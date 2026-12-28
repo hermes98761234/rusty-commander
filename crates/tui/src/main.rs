@@ -1,0 +1,220 @@
+//! Rusty Commander: composition root and terminal handling.
+
+mod actions;
+mod app;
+mod command;
+mod ui;
+mod views;
+
+#[cfg(test)]
+mod tests;
+
+use std::io::{self, stdout, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::DefaultTerminal;
+use rc_application::{Observer, Overwrite};
+use rc_infrastructure::{config_dir, run_shell, LocalFs, Settings, ZipArchiver};
+
+use app::{App, Host};
+
+fn enter() -> io::Result<()> {
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)
+}
+
+fn leave() -> io::Result<()> {
+    execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
+    disable_raw_mode()
+}
+
+fn wait_for_key() {
+    while let Ok(ev) = event::read() {
+        if matches!(ev, Event::Key(k) if k.kind == KeyEventKind::Press) {
+            break;
+        }
+    }
+}
+
+struct TerminalHost<'a> {
+    terminal: &'a mut DefaultTerminal,
+    /// The screen under the progress box.
+    backdrop: Buffer,
+    title: String,
+    last_draw: Option<Instant>,
+}
+
+impl TerminalHost<'_> {
+    fn popup(&mut self, lines: &[String], error: bool) {
+        let TerminalHost {
+            terminal,
+            backdrop,
+            title,
+            ..
+        } = self;
+        let _ = terminal.draw(|f| {
+            if f.area() == backdrop.area {
+                *f.buffer_mut() = backdrop.clone();
+            }
+            ui::draw_progress(f, title, lines, error);
+        });
+    }
+}
+
+impl Observer for TerminalHost<'_> {
+    fn progress(&mut self, path: &Path, done: u64, total: u64) -> bool {
+        while event::poll(Duration::ZERO).unwrap_or(false) {
+            if matches!(event::read(), Ok(Event::Key(k)) if k.code == KeyCode::Esc) {
+                return false;
+            }
+        }
+        if self.last_draw.is_none_or(|t| t.elapsed() > Duration::from_millis(80)) {
+            self.last_draw = Some(Instant::now());
+            let percent = (done.saturating_mul(100)).checked_div(total).unwrap_or(0).min(100) as usize;
+            let bar = format!("{}{} {percent}%", "█".repeat(percent / 3), "░".repeat(33 - percent / 3));
+            self.popup(&[path.display().to_string(), bar, "Esc = cancel".into()], false);
+        }
+        true
+    }
+
+    fn conflict(&mut self, path: &Path) -> Overwrite {
+        let lines = [
+            "File already exists:".into(),
+            path.display().to_string(),
+            "[Y]es  [N]o  [A]ll  [S]kip all  [Esc] cancel".into(),
+        ];
+        self.popup(&lines, true);
+        loop {
+            match event::read() {
+                Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => match k.code {
+                    KeyCode::Char('y' | 'Y') => return Overwrite::Yes,
+                    KeyCode::Char('n' | 'N') => return Overwrite::No,
+                    KeyCode::Char('a' | 'A') => return Overwrite::All,
+                    KeyCode::Char('s' | 'S') => return Overwrite::SkipAll,
+                    KeyCode::Esc => return Overwrite::Cancel,
+                    _ => {}
+                },
+                Ok(Event::Resize(..)) => self.popup(&lines, true),
+                Ok(_) => {}
+                Err(_) => return Overwrite::Cancel,
+            }
+        }
+    }
+}
+
+impl Host for TerminalHost<'_> {
+    fn begin(&mut self, title: &str) {
+        self.title = title.to_string();
+        self.last_draw = None;
+    }
+
+    fn run_command(&mut self, cmd: &str, cwd: &Path) -> io::Result<()> {
+        leave()?;
+        println!("{}> {cmd}", cwd.display());
+        let status = run_shell(cmd, cwd);
+        if let Ok(s) = &status {
+            if !s.success() {
+                println!("[{s}]");
+            }
+        }
+        print!("\nPress any key to return...");
+        stdout().flush()?;
+        enable_raw_mode()?;
+        wait_for_key();
+        println!("\r");
+        enter()?;
+        self.terminal.clear()?;
+        status.map(drop)
+    }
+
+    fn user_screen(&mut self) {
+        let _ = execute!(stdout(), LeaveAlternateScreen);
+        wait_for_key();
+        let _ = execute!(stdout(), EnterAlternateScreen);
+        let _ = self.terminal.clear();
+    }
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    while !app.quit {
+        let backdrop = terminal.draw(|f| ui::draw(f, app))?.buffer.clone();
+        // Wake up once a second so the clock stays current.
+        if !event::poll(Duration::from_secs(1))? {
+            continue;
+        }
+        let ev = event::read()?;
+        let mut host = TerminalHost {
+            terminal,
+            backdrop,
+            title: String::new(),
+            last_draw: None,
+        };
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k, &mut host),
+            Event::Mouse(m) => app.handle_mouse(m, &mut host),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+const USAGE: &str = "Usage: rcmd [LEFT_DIR [RIGHT_DIR]]
+A two-panel file manager in the spirit of Norton Commander. Press F1 inside for keys.
+  -h, --help       show this help
+  -V, --version    show the version";
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Some("-V" | "--version") => {
+            println!("rcmd {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
+    let config = config_dir();
+    let cwd = std::env::current_dir()?;
+    let resolve = |a: &String| -> io::Result<PathBuf> {
+        let p = std::path::absolute(a)?;
+        if p.is_dir() {
+            Ok(p)
+        } else {
+            Err(io::Error::other(format!("not a directory: {a}")))
+        }
+    };
+    let left = args.first().map(resolve).transpose()?.unwrap_or_else(|| cwd.clone());
+    let saved = Settings::load(&config)
+        .get("right.path")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let right = args.get(1).map(resolve).transpose()?.or(saved).unwrap_or(cwd);
+    let mut app = App::new(Box::new(LocalFs), Box::new(ZipArchiver), config, [left, right]);
+
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = leave();
+        hook(info);
+    }));
+    enter()?;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout()))?;
+    terminal.clear()?;
+    let result = run(&mut terminal, &mut app);
+    leave()?;
+    terminal.show_cursor()?;
+    result
+}

@@ -1,0 +1,21 @@
+[package]
+name = "rc-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rc-domain = { path = "../domain" }
+rc-application = { path = "../application" }
+rc-infrastructure = { path = "../infrastructure" }
+ratatui = "0.30.2"
+chrono = "0.4.46"
+unicode-width = "0.2.3"
+
+[[bin]]
+name = "rcmd"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile = "3.27.0"

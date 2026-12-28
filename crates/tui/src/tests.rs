@@ -1,0 +1,272 @@
+//! The whole application driven by key presses, on a real temporary directory.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use rc_application::{Observer, Overwrite};
+use rc_infrastructure::{LocalFs, ZipArchiver};
+
+use crate::app::{App, Dialog, Host, Screen};
+use crate::command::{menu, Command};
+use crate::ui;
+
+#[derive(Default)]
+struct FakeHost {
+    ran: Vec<String>,
+}
+
+impl Observer for FakeHost {
+    fn progress(&mut self, _: &Path, _: u64, _: u64) -> bool {
+        true
+    }
+    fn conflict(&mut self, _: &Path) -> Overwrite {
+        Overwrite::No
+    }
+}
+
+impl Host for FakeHost {
+    fn begin(&mut self, _: &str) {}
+    fn run_command(&mut self, cmd: &str, _: &Path) -> io::Result<()> {
+        self.ran.push(cmd.into());
+        Ok(())
+    }
+    fn user_screen(&mut self) {}
+}
+
+struct Rig {
+    app: App,
+    host: FakeHost,
+    screen: Terminal<TestBackend>,
+    left: PathBuf,
+    right: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, right) = (dir.path().join("left"), dir.path().join("right"));
+        fs::create_dir_all(left.join("docs")).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("a.txt"), "alpha\nbeta\n").unwrap();
+        fs::write(left.join("b.bin"), [0u8, 1, 2]).unwrap();
+        let app = App::new(
+            Box::new(LocalFs),
+            Box::new(ZipArchiver),
+            dir.path().join("config"),
+            [left.clone(), right.clone()],
+        );
+        let screen = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        Rig {
+            app,
+            host: FakeHost::default(),
+            screen,
+            left,
+            right,
+            _dir: dir,
+        }
+    }
+
+    fn key_with(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        self.app.handle_key(KeyEvent::new(code, modifiers), &mut self.host);
+        self.draw();
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        self.key_with(code, KeyModifiers::NONE);
+    }
+
+    fn type_text(&mut self, s: &str) {
+        for c in s.chars() {
+            self.key(KeyCode::Char(c));
+        }
+    }
+
+    fn draw(&mut self) -> String {
+        let frame = self.screen.draw(|f| ui::draw(f, &mut self.app)).unwrap();
+        frame.buffer.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    fn select(&mut self, name: &str) {
+        assert!(self.app.panels[self.app.active].focus(name), "no {name}");
+    }
+}
+
+#[test]
+fn shows_both_panels_and_key_bar() {
+    let mut r = Rig::new();
+    let screen = r.draw();
+    for expected in ["a.txt", "docs", "Help", "Delete", "PullDn", "►SUB-DIR◄"] {
+        assert!(screen.contains(expected), "{expected}");
+    }
+}
+
+#[test]
+fn f7_f5_f6_f8_on_disk() {
+    let mut r = Rig::new();
+    r.key(KeyCode::F(7));
+    r.type_text("new");
+    r.key(KeyCode::Enter);
+    assert!(r.left.join("new").is_dir());
+
+    r.select("a.txt");
+    r.key(KeyCode::F(5));
+    r.key(KeyCode::Enter);
+    assert!(r.right.join("a.txt").exists() && r.left.join("a.txt").exists());
+
+    r.select("b.bin");
+    r.key(KeyCode::F(6));
+    r.key(KeyCode::Enter);
+    assert!(r.right.join("b.bin").exists() && !r.left.join("b.bin").exists());
+
+    r.select("a.txt");
+    r.key(KeyCode::F(8));
+    r.key(KeyCode::Esc);
+    assert!(r.left.join("a.txt").exists(), "Esc cancels delete");
+    r.key(KeyCode::F(8));
+    r.key(KeyCode::Enter);
+    assert!(!r.left.join("a.txt").exists());
+}
+
+#[test]
+fn viewer_and_editor() {
+    let mut r = Rig::new();
+    r.select("a.txt");
+    r.key(KeyCode::F(3));
+    assert!(r.draw().contains("View: a.txt"));
+    r.key(KeyCode::F(4));
+    assert!(r.draw().contains("61 6C 70 68 61"));
+    r.key(KeyCode::Esc);
+
+    r.key(KeyCode::F(4));
+    r.type_text("X");
+    r.key(KeyCode::Esc);
+    r.key(KeyCode::Esc);
+    assert!(
+        matches!(r.app.screen, Screen::Editor(_)),
+        "Esc on the save prompt keeps editing"
+    );
+    r.key(KeyCode::F(2));
+    r.key(KeyCode::Esc);
+    assert!(matches!(r.app.screen, Screen::Panels));
+    assert_eq!(fs::read_to_string(r.left.join("a.txt")).unwrap(), "Xalpha\nbeta\n");
+
+    r.key(KeyCode::F(4));
+    r.type_text("Y");
+    r.key(KeyCode::F(10));
+    r.key(KeyCode::Char('n'));
+    assert!(matches!(r.app.screen, Screen::Panels));
+    assert_eq!(fs::read_to_string(r.left.join("a.txt")).unwrap(), "Xalpha\nbeta\n");
+}
+
+#[test]
+fn command_line_cd_and_enter() {
+    let mut r = Rig::new();
+    r.type_text("cd docs");
+    r.key(KeyCode::Enter);
+    assert_eq!(r.app.panels[0].path, r.left.join("docs"));
+    r.key(KeyCode::Enter); // on ".."
+    assert_eq!(r.app.panels[0].path, r.left);
+    assert_eq!(r.app.panels[0].current().unwrap().name, "docs");
+    r.type_text("echo hi");
+    r.key(KeyCode::Enter);
+    assert_eq!(r.host.ran, ["echo hi"]);
+}
+
+#[test]
+fn pack_browse_and_extract_zip() {
+    let mut r = Rig::new();
+    r.select("a.txt");
+    r.key_with(KeyCode::F(5), KeyModifiers::ALT);
+    r.key(KeyCode::Enter);
+    assert!(r.right.join("a.zip").exists());
+    r.key(KeyCode::Tab);
+    r.select("a.zip");
+    r.key(KeyCode::Enter);
+    assert!(r.app.panels[1].archive.is_some());
+    assert!(r.app.panels[1].focus("a.txt"));
+    r.key(KeyCode::F(8));
+    assert!(matches!(r.app.dialog, Some(Dialog::Message { error: true, .. })));
+    r.key(KeyCode::Esc);
+    r.key(KeyCode::F(3));
+    assert!(r.draw().contains("alpha"));
+    r.key(KeyCode::Esc);
+    fs::remove_file(r.left.join("a.txt")).unwrap();
+    r.key(KeyCode::F(5));
+    r.key(KeyCode::Enter);
+    assert_eq!(fs::read_to_string(r.left.join("a.txt")).unwrap(), "alpha\nbeta\n");
+}
+
+#[test]
+fn every_menu_command_is_safe_to_run_and_draw() {
+    for m in 0..5 {
+        for (_, _, command) in menu(m).into_iter().flatten() {
+            for name in ["..", "docs", "a.txt"] {
+                let mut r = Rig::new();
+                r.app.options.confirm_delete = true;
+                r.select(name);
+                r.app.execute(command, &mut r.host);
+                r.draw();
+                for _ in 0..3 {
+                    r.key(KeyCode::Esc);
+                }
+                assert!(r.left.join("a.txt").exists() || command == Command::Swap);
+            }
+        }
+    }
+}
+
+#[test]
+fn survives_tiny_terminals_and_mashed_keys() {
+    let mut r = Rig::new();
+    let codes = [
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::PageDown,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::Tab,
+        KeyCode::Insert,
+        KeyCode::Esc,
+        KeyCode::F(9),
+        KeyCode::F(1),
+        KeyCode::Enter,
+        KeyCode::F(3),
+        KeyCode::F(4),
+        KeyCode::Backspace,
+    ];
+    for (w, h) in [(1, 1), (40, 10), (41, 11), (80, 24), (200, 60)] {
+        r.screen = Terminal::new(TestBackend::new(w, h)).unwrap();
+        for i in 0..400 {
+            r.key(codes[(i * 7 + i / 5) % codes.len()]);
+        }
+    }
+}
+
+#[test]
+fn mouse_selects_and_opens() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let mut r = Rig::new();
+    r.draw();
+    let click = |r: &mut Rig, button, row| {
+        let e = MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column: 3,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        r.app.handle_mouse(e, &mut r.host);
+    };
+    // Rows: border, header, "..", "docs", "a.txt".
+    click(&mut r, MouseButton::Right, 4);
+    assert!(r.app.panels[0].is_selected("a.txt"));
+    click(&mut r, MouseButton::Left, 3);
+    click(&mut r, MouseButton::Left, 3);
+    assert_eq!(r.app.panels[0].path, r.left.join("docs"));
+}
