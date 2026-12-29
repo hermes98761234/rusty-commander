@@ -2,43 +2,54 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)build
+        required: true
 permissions:
   contents: write
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
 jobs:
   create:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - run: gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --generate-notes
   build:
     needs: create
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-latest, targets: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl }
+          # Both Mac builds share one runner: a second macOS job often waits until it is dropped.
+          - { os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin }
+          - { os: windows-latest, targets: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup target add ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build and upload
         shell: bash
         run: |
-          name="rcmd-$GITHUB_REF_NAME-${{ matrix.target }}"
-          cp README.md LICENSE "target/${{ matrix.target }}/release/"
-          cd "target/${{ matrix.target }}/release"
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            7z a "$name.zip" rcmd.exe README.md LICENSE
-            gh release upload "$GITHUB_REF_NAME" "$name.zip"
-          else
-            tar czf "$name.tar.gz" rcmd README.md LICENSE
-            gh release upload "$GITHUB_REF_NAME" "$name.tar.gz"
-          fi
-        env:
-          GH_TOKEN: ${{ github.token }}
+          for target in ${{ matrix.targets }}; do
+            rustup target add "$target"
+            cargo build --release --locked --target "$target"
+            name="rcmd-$TAG-$target"
+            cp README.md LICENSE "target/$target/release/"
+            cd "target/$target/release"
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              file="$name.zip"
+              7z a "$file" rcmd.exe README.md LICENSE
+            else
+              file="$name.tar.gz"
+              tar czf "$file" rcmd README.md LICENSE
+            fi
+            gh release upload "$TAG" "$file" --clobber
+            cd "$GITHUB_WORKSPACE"
+          done
