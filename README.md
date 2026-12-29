@@ -11,6 +11,12 @@ One small binary, the classic blue screen, F1–F10 where you expect them.
 ## Install
 
 Download a binary for your system from [Releases](https://github.com/hermes98761234/rusty-commander/releases/latest),
+| System | x86-64 | ARM64 | ARM 32-bit |
+|---|---|---|---|
+| Linux (static) | `x86_64-unknown-linux-musl` | `aarch64-unknown-linux-musl` | `armv7-unknown-linux-musleabihf` |
+| macOS | `x86_64-apple-darwin` | `aarch64-apple-darwin` | |
+| Windows | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` | |
+
 or build it:
 
 ```sh

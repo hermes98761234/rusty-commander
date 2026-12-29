@@ -24,12 +24,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, targets: x86_64-unknown-linux-musl }
+          - { os: ubuntu-latest, targets: x86_64-unknown-linux-musl armv7-unknown-linux-musleabihf }
           - { os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl }
           # Both Mac builds share one runner: a second macOS job often waits until it is dropped.
           - { os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin }
           - { os: windows-latest, targets: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, targets: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER: rust-lld
     steps:
       - uses: actions/checkout@v4
         with:
