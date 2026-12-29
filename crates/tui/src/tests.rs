@@ -38,7 +38,7 @@ impl Host for FakeHost {
     fn terminal(&mut self, _: &mut dyn rc_application::Stream, _: &std::path::Path) -> io::Result<()> {
         Ok(())
     }
-    fn toggle_lines(&mut self) {}
+    fn resize_window(&mut self, _: u16) {}
     fn suspend(&mut self, work: &mut dyn FnMut()) {
         work();
     }
@@ -459,4 +459,16 @@ fn disks_are_erased_only_after_typing_yes() {
     text(&mut r, "YES");
     r.key(KeyCode::Enter);
     assert_eq!(*disks.0.borrow(), ["format /dev/sdx DISK", "copy /dev/sdx /dev/sdy"]);
+}
+
+#[test]
+fn line_count_toggles_and_folders_are_not_mailed() {
+    let mut r = Rig::new();
+    r.app.execute(Command::Lines, &mut r.host);
+    assert_eq!(r.app.rows, 25);
+    r.app.execute(Command::Lines, &mut r.host);
+    assert_eq!(r.app.rows, 50);
+    r.select("docs");
+    r.app.execute(Command::Mail, &mut r.host);
+    assert!(matches!(r.app.dialog, Some(Dialog::Message { error: true, .. })));
 }

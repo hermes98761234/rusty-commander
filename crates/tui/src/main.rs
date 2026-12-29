@@ -20,9 +20,10 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, size, EnterAlternateScreen, LeaveAlternateScreen, SetSize,
+    disable_raw_mode, enable_raw_mode, size, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, SetSize,
 };
-use ratatui::DefaultTerminal;
+use ratatui::layout::Rect;
+use ratatui::{DefaultTerminal, TerminalOptions, Viewport};
 use rc_application::{xmodem_receive, xmodem_send, Observer, Overwrite, Stream};
 use rc_infrastructure::{config_dir, run_shell, serve, Archives, RoutedFs, Settings, SystemDisks, Viewers};
 
@@ -46,8 +47,23 @@ fn wait_for_key() {
     }
 }
 
+/// Gives the screen `rows` lines of the window (0: all of it). The viewport is fixed so that
+/// 25-line mode works even where the terminal does not let programs resize it.
+fn fit(terminal: &mut DefaultTerminal, rows: u16) -> io::Result<()> {
+    let (columns, height) = size()?;
+    let height = if rows == 0 { height } else { height.min(rows) };
+    let want = Rect::new(0, 0, columns, height);
+    if terminal.get_frame().area() != want {
+        execute!(stdout(), Clear(ClearType::All))?;
+        terminal.resize(want)?;
+        terminal.clear()?;
+    }
+    Ok(())
+}
+
 struct TerminalHost<'a> {
     terminal: &'a mut DefaultTerminal,
+    rows: u16,
     /// The screen under the progress box.
     backdrop: Buffer,
     title: String,
@@ -60,8 +76,10 @@ impl TerminalHost<'_> {
             terminal,
             backdrop,
             title,
+            rows,
             ..
         } = self;
+        let _ = fit(terminal, *rows);
         let _ = terminal.draw(|f| {
             if f.area() == backdrop.area {
                 *f.buffer_mut() = backdrop.clone();
@@ -146,10 +164,10 @@ impl Host for TerminalHost<'_> {
         result
     }
 
-    fn toggle_lines(&mut self) {
+    fn resize_window(&mut self, rows: u16) {
         // Terminals that do not allow programs to resize them ignore this.
-        if let Ok((columns, rows)) = size() {
-            let _ = execute!(stdout(), SetSize(columns, if rows < 50 { 50 } else { 25 }));
+        if let Ok((columns, _)) = size() {
+            let _ = execute!(stdout(), SetSize(columns, rows));
         }
     }
 
@@ -296,6 +314,7 @@ fn xmodem(line: &mut dyn Stream, dir: &Path, send: bool) -> io::Result<()> {
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     while !app.quit {
+        fit(terminal, app.rows)?;
         let backdrop = terminal.draw(|f| ui::draw(f, app))?.buffer.clone();
         // Wake up once a second so the clock stays current.
         if !event::poll(Duration::from_secs(1))? {
@@ -304,6 +323,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         let ev = event::read()?;
         let mut host = TerminalHost {
             terminal,
+            rows: app.rows,
             backdrop,
             title: String::new(),
             last_draw: None,
@@ -376,7 +396,10 @@ fn main() -> io::Result<()> {
         hook(info);
     }));
     enter()?;
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout()))?;
+    let (columns, height) = size()?;
+    let viewport = Viewport::Fixed(Rect::new(0, 0, columns, height));
+    let backend = ratatui::backend::CrosstermBackend::new(stdout());
+    let mut terminal = ratatui::Terminal::with_options(backend, TerminalOptions { viewport })?;
     terminal.clear()?;
     let result = run(&mut terminal, &mut app);
     leave()?;

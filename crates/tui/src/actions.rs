@@ -10,7 +10,7 @@ use rc_application::{
 use rc_domain::{
     differing, expand_placeholders, parse_menu, table_lines, ArchiveLocation, Preview, TextBuffer, ViewMode,
 };
-use rc_infrastructure::{open_serial, print, quote, Settings, TempDir};
+use rc_infrastructure::{mail, open_serial, print, quote, Settings, TempDir};
 
 use crate::app::{file_name, Action, App, Dialog, Host, Pick, Screen};
 use crate::command::{Command, HELP, LEFT, MENU_TITLES, RIGHT};
@@ -334,7 +334,11 @@ impl App {
                 self.input("Terminal", prompt, &format!("{device} 115200"), Action::Terminal);
             }
             C::EditColours => self.dialog = Some(Dialog::Colours { sel: 0 }),
-            C::Lines => host.toggle_lines(),
+            C::Lines => {
+                self.rows = if self.rows == 25 { 50 } else { 25 };
+                host.resize_window(self.rows);
+            }
+            C::Mail => self.send_by_mail(),
             C::Link => match self.link.host() {
                 Some(name) => {
                     self.dialog = Some(Dialog::Confirm {
@@ -420,6 +424,7 @@ impl App {
         s.set("auto_menus", o.auto_menus);
         s.set("path_prompt", o.path_prompt);
         s.set("half_height", o.half_height);
+        s.set("rows", self.rows.to_string());
         s.set("colours", self.theme.label());
         for i in 0..ELEMENTS.len() {
             if let Some(v) = self.palette.encode(i) {
@@ -665,6 +670,28 @@ impl App {
             }
         }
         self.message("System information", text.trim_end());
+    }
+
+    fn send_by_mail(&mut self) {
+        if self.not_in_archive() {
+            return;
+        }
+        let dir = self.panel().path.clone();
+        if self.remote_dir(&dir).is_some() {
+            return self.error("Copy the files to this machine first.");
+        }
+        let targets = self.panel().targets();
+        if targets.is_empty() {
+            return;
+        }
+        if targets.iter().any(|e| e.is_dir) {
+            return self.error("A folder cannot be attached. Pack it first (Alt+F5).");
+        }
+        let files: Vec<PathBuf> = targets.iter().map(|e| dir.join(&e.name)).collect();
+        match mail(&files) {
+            Ok(()) => self.message("Mail", "A draft was opened in your mail program."),
+            Err(e) => self.error(e),
+        }
     }
 
     fn ask_print(&mut self, host: &mut dyn Host) {

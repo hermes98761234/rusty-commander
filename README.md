@@ -100,8 +100,10 @@ Where the original relied on DOS or on hardware of its time, this does the neare
 - **Format, copy and label disk** work on removable disks only, ask you to type `YES` before erasing, and on Linux
   need write access to the device (usually root) with the disk unmounted. Format makes FAT32/FAT16. On Windows,
   copy disk copies files, not sectors.
-- **MCI Mail** is not included: the service no longer exists.
-- **25/50 lines** asks your terminal to resize; some terminals refuse.
+- **MCI Mail** closed years ago and cannot be recreated. **Files → Send by mail** instead opens a draft with the
+  selected files attached in your mail program (`xdg-email`, Apple Mail, classic Outlook); you press Send there.
+- **25/50 lines** (Alt+F9) draws the commander in 25 or up to 50 lines and asks the terminal to resize the
+  window. Where it refuses, 50-line mode is limited to the height of the window.
 - **Old formats:** password-protected Paradox tables are not opened, and memo text kept in `.MB` files is
   shown only in part. The Lotus 1-2-3, WordStar and WordPerfect viewers show cell values
   and plain text, without formatting, and have only been tested on small constructed samples.

@@ -30,8 +30,8 @@ pub trait Host: Observer {
     /// Talks to a serial line until Ctrl+].
     /// File transfers started from the terminal use paths relative to `dir`.
     fn terminal(&mut self, line: &mut dyn Stream, dir: &Path) -> io::Result<()>;
-    /// Asks the terminal to switch between 25 and 50 lines.
-    fn toggle_lines(&mut self);
+    /// Asks the terminal to make room for this many lines; many terminals refuse.
+    fn resize_window(&mut self, rows: u16);
 }
 
 pub enum Screen {
@@ -183,6 +183,8 @@ pub struct App {
     /// Open pull-down menu: (menu, item).
     pub menu: Option<(usize, usize)>,
     pub options: Options,
+    /// Screen height: 25 or 50 lines, or 0 for the whole window.
+    pub rows: u16,
     pub quit: bool,
     /// Where the panels were last drawn, for the mouse.
     pub areas: [Rect; 2],
@@ -215,6 +217,7 @@ impl App {
             p.show_hidden = settings.flag("show_hidden", true);
         }
         let mut app = App {
+            rows: settings.get("rows").and_then(|v| v.parse().ok()).unwrap_or(0),
             fs,
             archiver,
             disks,
