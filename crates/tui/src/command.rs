@@ -67,6 +67,8 @@ pub enum Command {
     ToggleHalfHeight,
     SetViewerProgram,
     SetEditorProgram,
+    EditColours,
+    Lines,
 }
 
 pub const MENU_TITLES: [&str; 6] = ["Left", "Files", "Disk", "Commands", "Options", "Right"];
@@ -167,6 +169,8 @@ pub fn menu(index: usize) -> Vec<MenuEntry> {
             Some(("Auto menus", "", ToggleAutoMenus)),
             None,
             Some(("Colours...", "", Colours)),
+            Some(("Edit colours...", "", EditColours)),
+            Some(("25/50 lines", "Alt+F9", Lines)),
             Some(("External viewer...", "", SetViewerProgram)),
             Some(("External editor...", "", SetEditorProgram)),
             None,
@@ -187,6 +191,7 @@ Alt+letters    quick search          Ctrl+PgUp    parent directory
 Ctrl+\\         root directory        Shift+F4     new file
 Alt+F1/F2      drive left/right      Alt+F5/F6    pack / unpack
 Alt+F3/F4      external view/edit    F9 Disk      sync, link, disks
+Alt+F9         25/50 lines           F9 Options   colours, settings
 Alt+F7         find file             Alt+F8       command history
 Alt+F10        directory tree        Ctrl+A       file attributes
 Ctrl+F1/F2     panel on/off          Ctrl+F3..F7  sort mode

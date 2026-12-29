@@ -6,14 +6,14 @@ use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use rc_application::{archive_children, Archiver, FileSystem, Link, Observer, Previewer};
+use rc_application::{archive_children, Archiver, FileSystem, Link, Observer, Previewer, Stream};
 use rc_domain::{
     association_for, expand_placeholders, ArchiveLocation, CommandLine, Entry, MenuItem, Panel, SortMode, ViewMode,
 };
 use rc_infrastructure::{quote, Settings};
 
 use crate::command::{menu, Command, LEFT, MENU_TITLES, RIGHT};
-use crate::theme::Theme;
+use crate::theme::{Palette, Theme};
 use crate::views::{Editor, Tree, Viewer};
 
 /// What the application needs from the terminal it runs in.
@@ -26,6 +26,10 @@ pub trait Host: Observer {
     fn user_screen(&mut self);
     /// Leaves the panels while `work` runs, so that it can ask for a password.
     fn suspend(&mut self, work: &mut dyn FnMut());
+    /// Talks to a serial line until Ctrl+].
+    fn terminal(&mut self, line: &mut dyn Stream) -> io::Result<()>;
+    /// Asks the terminal to switch between 25 and 50 lines.
+    fn toggle_lines(&mut self);
 }
 
 pub enum Screen {
@@ -44,6 +48,7 @@ pub enum Action {
     Unpack {
         from: ArchiveLocation,
         names: Vec<String>,
+        move_files: bool,
     },
     Delete(Vec<PathBuf>),
     MkDir,
@@ -77,6 +82,13 @@ pub enum Action {
     Print(Vec<u8>),
     ViewerProgram,
     EditorProgram,
+    Terminal,
+    ArchiveMoveIn {
+        sources: Vec<PathBuf>,
+        base: PathBuf,
+        names: Vec<String>,
+        to: ArchiveLocation,
+    },
 }
 
 #[derive(Clone)]
@@ -112,6 +124,10 @@ pub enum Dialog {
         then: Pick,
     },
     Tree(Tree),
+    /// The colour editor.
+    Colours {
+        sel: usize,
+    },
     Attributes {
         targets: Vec<PathBuf>,
         mode: Option<u32>,
@@ -140,6 +156,7 @@ pub struct App {
     pub link: Box<dyn Link>,
     pub viewers: Box<dyn Previewer>,
     pub theme: Theme,
+    pub palette: Palette,
     /// External viewer and editor commands; empty picks the system's.
     pub viewer_program: String,
     pub editor_program: String,
@@ -197,6 +214,13 @@ impl App {
                 .into_iter()
                 .find(|t| Some(t.label()) == settings.get("colours"))
                 .unwrap_or_default(),
+            palette: {
+                let mut p = Palette::default();
+                for i in 0..p.0.len() {
+                    p.decode(i, settings.get(&format!("colour.{i}")).unwrap_or_default());
+                }
+                p
+            },
             viewer_program: settings.get("viewer").unwrap_or_default().to_string(),
             editor_program: settings.get("editor").unwrap_or_default().to_string(),
             space: [None, None],
@@ -567,6 +591,7 @@ impl App {
                 (2, true, ..) => C::TogglePanel(RIGHT),
                 (3..=7, true, ..) => C::SetSort(a, SortMode::ALL[n as usize - 3]),
                 (4, _, _, true) | (16, ..) => C::NewFile,
+                (9, false, true, _) => C::Lines,
                 (9, _, _, true) | (21, ..) => C::SaveSetup,
                 (1, ..) => C::Help,
                 (2, ..) => C::UserMenu,

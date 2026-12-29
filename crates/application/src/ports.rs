@@ -113,6 +113,11 @@ pub trait Link {
     fn disconnect(&self);
 }
 
+/// A two-way byte stream, such as a serial line.
+pub trait Stream: std::io::Read + std::io::Write {}
+
+impl<T: std::io::Read + std::io::Write + ?Sized> Stream for T {}
+
 /// The file viewers for formats that are not plain text.
 pub trait Previewer {
     /// `None` when the format is not recognised.

@@ -15,14 +15,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, size, EnterAlternateScreen, LeaveAlternateScreen, SetSize,
 };
 use ratatui::DefaultTerminal;
-use rc_application::{Observer, Overwrite};
+use rc_application::{Observer, Overwrite, Stream};
 use rc_infrastructure::{config_dir, run_shell, serve, Archives, RoutedFs, Settings, Viewers};
 
 use app::{App, Host};
@@ -137,6 +137,21 @@ impl Observer for TerminalHost<'_> {
 }
 
 impl Host for TerminalHost<'_> {
+    fn terminal(&mut self, line: &mut dyn Stream) -> io::Result<()> {
+        execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
+        let result = session(line);
+        execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+        self.terminal.clear()?;
+        result
+    }
+
+    fn toggle_lines(&mut self) {
+        // Terminals that do not allow programs to resize them ignore this.
+        if let Ok((columns, rows)) = size() {
+            let _ = execute!(stdout(), SetSize(columns, if rows < 50 { 50 } else { 25 }));
+        }
+    }
+
     fn suspend(&mut self, work: &mut dyn FnMut()) {
         let _ = leave();
         work();
@@ -173,6 +188,46 @@ impl Host for TerminalHost<'_> {
         wait_for_key();
         let _ = execute!(stdout(), EnterAlternateScreen);
         let _ = self.terminal.clear();
+    }
+}
+
+/// The serial terminal: keys go to the line, its bytes go to the screen.
+fn session(line: &mut dyn Stream) -> io::Result<()> {
+    print!("Connected. Ctrl+] returns to the commander.\r\n");
+    let mut out = stdout();
+    let mut buffer = [0u8; 1024];
+    loop {
+        match line.read(&mut buffer) {
+            Ok(0) => {}
+            Ok(n) => out.write_all(&buffer[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(e),
+        }
+        out.flush()?;
+        if !event::poll(Duration::from_millis(5))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else { continue };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let bytes: Vec<u8> = match key.code {
+            // Terminals report Ctrl+] as itself or as Ctrl+5.
+            KeyCode::Char(']' | '5') if ctrl => return Ok(()),
+            KeyCode::Char(c) if ctrl && c.is_ascii_alphabetic() => vec![c.to_ascii_lowercase() as u8 - b'a' + 1],
+            KeyCode::Char(c) => c.to_string().into_bytes(),
+            KeyCode::Enter => vec![b'\r'],
+            KeyCode::Backspace => vec![8],
+            KeyCode::Tab => vec![b'\t'],
+            KeyCode::Esc => vec![27],
+            KeyCode::Up => b"\x1b[A".to_vec(),
+            KeyCode::Down => b"\x1b[B".to_vec(),
+            KeyCode::Right => b"\x1b[C".to_vec(),
+            KeyCode::Left => b"\x1b[D".to_vec(),
+            _ => continue,
+        };
+        line.write_all(&bytes)?;
     }
 }
 

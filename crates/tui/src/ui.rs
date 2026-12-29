@@ -11,6 +11,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::app::{file_name, App, Dialog, Screen};
 use crate::command::{menu, MENU_TITLES};
+use crate::theme::ELEMENTS;
 use crate::views::{printable, Editor, Tree, Viewer};
 
 const fn st(fg: Color, bg: Color) -> Style {
@@ -737,6 +738,7 @@ fn draw_dialog(f: &mut Frame, dialog: &Dialog) {
             let inner = Rect::new(r.x + 2, r.y + 1, r.width.saturating_sub(4), r.height.saturating_sub(2));
             draw_tree(f.buffer_mut(), inner, tree, true, DIALOG, DIALOG_FIELD);
         }
+        Dialog::Colours { .. } => {}
         Dialog::Attributes {
             targets,
             mode,
@@ -791,6 +793,34 @@ fn draw_dialog(f: &mut Frame, dialog: &Dialog) {
             );
         }
     }
+}
+
+/// Drawn after the colour remap, so that each sample shows its own element's colours.
+fn draw_colours(f: &mut Frame, app: &App, sel: usize) {
+    let r = popup(f.area(), 46, ELEMENTS.len() as u16 + 5);
+    let buf = f.buffer_mut();
+    frame_box(buf, r, "Colours", DIALOG, BorderType::Double);
+    for (i, (label, _, _)) in ELEMENTS.iter().enumerate() {
+        let (fg, bg) = app.palette.get(i);
+        let y = r.y + 1 + i as u16;
+        text(buf, r.x + 2, y, 2, if i == sel { "► " } else { "  " }, DIALOG);
+        text(
+            buf,
+            r.x + 4,
+            y,
+            r.width.saturating_sub(6),
+            &format!(" {label} "),
+            st(fg, bg),
+        );
+    }
+    center(
+        buf,
+        r,
+        r.bottom().saturating_sub(3),
+        "←→ text  PgUp/PgDn background",
+        DIALOG,
+    );
+    center(buf, r, r.bottom().saturating_sub(2), "Del default   Enter done", DIALOG);
 }
 
 fn draw_viewer(f: &mut Frame, v: &mut Viewer) {
@@ -897,7 +927,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Some(d) = &app.dialog {
         draw_dialog(f, d);
     }
-    app.theme.apply(f.buffer_mut());
+    app.theme.apply(&app.palette, f.buffer_mut());
+    if let Some(Dialog::Colours { sel }) = app.dialog {
+        draw_colours(f, app, sel);
+    }
 }
 
 /// The box shown while a long operation runs, or when it needs an answer.

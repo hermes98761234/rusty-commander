@@ -54,7 +54,9 @@ fn kind(name: &str) -> Option<Kind> {
         Kind::Single(Codec::Xz)
     } else if ends(&[".7z"]) {
         Kind::SevenZ
-    } else if ends(&[".rar", ".lzh", ".lha", ".arj", ".cab", ".iso", ".cpio"]) {
+    } else if ends(&[
+        ".rar", ".lzh", ".lha", ".arj", ".cab", ".iso", ".cpio", ".arc", ".pak", ".zoo",
+    ]) {
         Kind::External
     } else {
         return None;
@@ -495,14 +497,27 @@ fn update(
 /// Unpacks a RAR, LZH, ARJ, ... with an external program into a private directory.
 fn external_unpack(archive: &Path) -> io::Result<tempdir::TempDir> {
     let dir = tempdir::TempDir::new()?;
-    let arj = archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("arj"));
+    let is = |list: &[&str]| {
+        archive
+            .extension()
+            .is_some_and(|e| list.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    };
+    let (arj, ancient) = (is(&["arj"]), is(&["arc", "pak", "zoo"]));
     // Windows and macOS ship libarchive's tar; elsewhere it is `bsdtar`.
     let bsdtar = if cfg!(any(windows, target_os = "macos")) {
         "tar"
     } else {
         "bsdtar"
     };
-    let mut command = if arj {
+    let mut command = if ancient {
+        // `unar` (The Unarchiver) is what still reads the BBS-era formats.
+        let mut c = Command::new("unar");
+        c.args(["-quiet", "-no-directory", "-output-directory"])
+            .arg(dir.path())
+            .arg("--")
+            .arg(archive);
+        c
+    } else if arj {
         let mut c = Command::new("7z");
         let mut out = std::ffi::OsString::from("-o");
         out.push(dir.path());

@@ -10,11 +10,11 @@ use rc_application::{
 use rc_domain::{
     differing, expand_placeholders, parse_menu, table_lines, ArchiveLocation, Preview, TextBuffer, ViewMode,
 };
-use rc_infrastructure::{print, quote, Settings, TempDir};
+use rc_infrastructure::{open_serial, print, quote, Settings, TempDir};
 
 use crate::app::{file_name, Action, App, Dialog, Host, Pick, Screen};
 use crate::command::{Command, HELP, LEFT, MENU_TITLES, RIGHT};
-use crate::theme::Theme;
+use crate::theme::{Theme, ELEMENTS};
 use crate::views::{Editor, Tree, Viewer};
 
 const VIEW_LIMIT: usize = 16 << 20;
@@ -188,7 +188,16 @@ impl App {
                 };
                 if let Some((from, names)) = loc {
                     let dest = self.other().path.to_string_lossy().into_owned();
-                    self.input("Unpack", "Extract to:", &dest, Action::Unpack { from, names });
+                    self.input(
+                        "Unpack",
+                        "Extract to:",
+                        &dest,
+                        Action::Unpack {
+                            from,
+                            names,
+                            move_files: false,
+                        },
+                    );
                 }
             }
             C::Split => {
@@ -318,7 +327,13 @@ impl App {
             C::FormatDisk => self.prepare_disk_command("format"),
             C::CopyDisk => self.prepare_disk_command("copy"),
             C::LabelDisk => self.prepare_disk_command("label"),
-            C::Terminal => self.prepare_disk_command("terminal"),
+            C::Terminal => {
+                let device = if cfg!(windows) { "COM1" } else { "/dev/ttyUSB0" };
+                let prompt = "Serial device and speed (Ctrl+] leaves the terminal):";
+                self.input("Terminal", prompt, &format!("{device} 115200"), Action::Terminal);
+            }
+            C::EditColours => self.dialog = Some(Dialog::Colours { sel: 0 }),
+            C::Lines => host.toggle_lines(),
             C::Link => match self.link.host() {
                 Some(name) => {
                     self.dialog = Some(Dialog::Confirm {
@@ -405,6 +420,11 @@ impl App {
         s.set("path_prompt", o.path_prompt);
         s.set("half_height", o.half_height);
         s.set("colours", self.theme.label());
+        for i in 0..ELEMENTS.len() {
+            if let Some(v) = self.palette.encode(i) {
+                s.set(&format!("colour.{i}"), v);
+            }
+        }
         s.set("viewer", &self.viewer_program);
         s.set("editor", &self.editor_program);
         match s.save(&self.config) {
@@ -442,14 +462,23 @@ impl App {
 
     fn ask_transfer(&mut self, move_files: bool) {
         if let Some(from) = self.panel().archive.clone() {
-            if move_files {
-                self.not_in_archive();
+            if move_files && self.read_only_archive() {
                 return;
             }
             let names = self.panel().targets().into_iter().map(|e| e.name).collect::<Vec<_>>();
             if !names.is_empty() {
                 let dest = self.other().path.to_string_lossy().into_owned();
-                self.input("Copy", "Extract to:", &dest, Action::Unpack { from, names });
+                let title = if move_files { "Move out of archive" } else { "Copy" };
+                self.input(
+                    title,
+                    "Extract to:",
+                    &dest,
+                    Action::Unpack {
+                        from,
+                        names,
+                        move_files,
+                    },
+                );
             }
             return;
         }
@@ -459,10 +488,28 @@ impl App {
         }
         if let Some(to) = self.other().archive.clone() {
             let base = self.panel().path.clone();
-            if move_files || !self.archiver.writable(&file_name(&to.file)) || self.remote_dir(&base).is_some() {
-                return self.error("Only copying local files into ZIP and TAR archives is possible.");
+            if !self.archiver.writable(&file_name(&to.file)) || self.remote_dir(&base).is_some() {
+                return self.error("Only local files can go into ZIP and TAR archives.");
             }
-            let names = self.panel().targets().into_iter().map(|e| e.name).collect();
+            let names: Vec<String> = self.panel().targets().into_iter().map(|e| e.name).collect();
+            if move_files {
+                // Sources are deleted afterwards, so everything in them must really get stored.
+                if sources.iter().any(|s| to.file.starts_with(s)) || !sources.iter().all(|s| self.only_plain(s)) {
+                    return self
+                        .error("These contain links, special files or the archive itself: copy them instead.");
+                }
+                self.dialog = Some(Dialog::Confirm {
+                    title: "Move".into(),
+                    text: format!("Move {} into {}?", describe(&sources), file_name(&to.file)),
+                    then: Action::ArchiveMoveIn {
+                        sources,
+                        base,
+                        names,
+                        to,
+                    },
+                });
+                return;
+            }
             self.dialog = Some(Dialog::Confirm {
                 title: "Copy".into(),
                 text: format!(
@@ -560,6 +607,19 @@ impl App {
         }
     }
 
+    /// True when a tree holds only regular files and directories.
+    fn only_plain(&self, path: &Path) -> bool {
+        match self.fs.stat(path) {
+            Some(e) if e.is_link => false,
+            Some(e) if e.is_dir => self
+                .fs
+                .list(path)
+                .is_ok_and(|l| l.iter().all(|c| self.only_plain(&path.join(&c.name)))),
+            Some(_) => std::fs::metadata(path).map_or(true, |m| m.is_file()),
+            None => false,
+        }
+    }
+
     fn ask_sync(&mut self, host: &mut dyn Host) {
         let (a, b) = (self.panels[LEFT].path.clone(), self.panels[RIGHT].path.clone());
         if self.panels.iter().any(|p| p.archive.is_some()) || self.fs.same(&a, &b) {
@@ -592,22 +652,19 @@ impl App {
             match what {
                 "format" => "format ?: /FS:FAT32 /Q",
                 "copy" => r"robocopy ?:\ ?:\ /E",
-                "label" => "label ?: NAME",
-                _ => "plink -serial COM1",
+                _ => "label ?: NAME",
             }
         } else if cfg!(target_os = "macos") {
             match what {
                 "format" => "diskutil eraseDisk FAT32 NAME /dev/diskN",
                 "copy" => "sudo dd if=/dev/rdiskN of=/dev/rdiskM bs=4m",
-                "label" => "diskutil rename /dev/diskNsM NAME",
-                _ => "screen /dev/cu.usbserial 115200",
+                _ => "diskutil rename /dev/diskNsM NAME",
             }
         } else {
             match what {
                 "format" => "sudo mkfs.vfat -n NAME /dev/sdXN",
                 "copy" => "sudo dd if=/dev/sdX of=/dev/sdY bs=4M status=progress",
-                "label" => "sudo fatlabel /dev/sdXN NAME",
-                _ => "screen /dev/ttyUSB0 115200",
+                _ => "sudo fatlabel /dev/sdXN NAME",
             }
         };
         self.cmd.set(command);
@@ -875,6 +932,28 @@ impl App {
                 Ok(()) => self.message("Print", "Sent to the printer."),
                 Err(e) => self.error(e),
             },
+            Action::Terminal => match open_serial(&value) {
+                Ok(mut line) => {
+                    if let Err(e) = host.terminal(line.as_mut()) {
+                        self.error(e);
+                    }
+                }
+                Err(e) => self.error(e),
+            },
+            Action::ArchiveMoveIn {
+                sources,
+                base,
+                names,
+                to,
+            } => {
+                host.begin("Moving into archive");
+                let result = match self.archiver.add(&to.file, &to.inner, &base, &names, host) {
+                    Ok(_) => delete(self.fs.as_ref(), &sources, host).map(|_| String::new()),
+                    Err(e) => Err(OpError::Io(to.file, e)),
+                };
+                self.panels[self.active].clear_selection();
+                self.finish(result);
+            }
             Action::ViewerProgram => self.viewer_program = value.trim().to_string(),
             Action::EditorProgram => self.editor_program = value.trim().to_string(),
             Action::Transfer { sources, move_files } => {
@@ -898,14 +977,41 @@ impl App {
                     n => format!("{} done, {n} skipped.", r.done),
                 }));
             }
-            Action::Unpack { from, names } => {
+            Action::Unpack {
+                from,
+                names,
+                move_files,
+            } => {
                 if value.is_empty() {
                     return;
                 }
                 let dest = dir.join(&value);
                 host.begin("Extracting");
                 let result = self.archiver.extract(&from.file, &from.inner, &names, &dest, host);
-                self.finish(result.map(|_| String::new()).map_err(|e| OpError::Io(from.file, e)));
+                let result = result.and_then(|written| {
+                    if !move_files {
+                        return Ok(String::new());
+                    }
+                    // Delete from the archive only if every file under the names arrived.
+                    let paths: Vec<String> = names.iter().map(|n| join_inner(&from.inner, n)).collect();
+                    let expected = self
+                        .archiver
+                        .list(&from.file)?
+                        .iter()
+                        .filter(|i| !i.is_dir)
+                        .filter(|i| {
+                            paths
+                                .iter()
+                                .any(|p| i.path == *p || i.path.starts_with(&format!("{p}/")))
+                        })
+                        .count();
+                    if written < expected {
+                        return Ok("Some files were skipped, so the archive was left unchanged.".to_string());
+                    }
+                    self.archiver.remove(&from.file, &paths, host)?;
+                    Ok(String::new())
+                });
+                self.finish(result.map_err(|e| OpError::Io(from.file, e)));
             }
             Action::Delete(targets) => {
                 host.begin("Deleting");
@@ -1139,6 +1245,21 @@ impl App {
                     _ => {}
                 }
                 self.dialog = Some(Dialog::Tree(tree));
+            }
+            Dialog::Colours { mut sel } => {
+                let n = ELEMENTS.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::F(10) => return,
+                    KeyCode::Up => sel = (sel + n - 1) % n,
+                    KeyCode::Down => sel = (sel + 1) % n,
+                    KeyCode::Right => self.palette.cycle(sel, false, 1),
+                    KeyCode::Left => self.palette.cycle(sel, false, 15),
+                    KeyCode::PageDown => self.palette.cycle(sel, true, 1),
+                    KeyCode::PageUp => self.palette.cycle(sel, true, 15),
+                    KeyCode::Delete => self.palette.0[sel] = None,
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Colours { sel });
             }
             Dialog::Attributes {
                 targets,

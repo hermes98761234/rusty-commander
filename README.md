@@ -33,6 +33,7 @@ The downloaded binaries are not code-signed, so macOS and Windows may warn on fi
 | ![Quick view](docs/screenshots/quickview.png) **Ctrl+Q** quick view | ![Info panel](docs/screenshots/info.png) **Ctrl+L** info panel |
 | ![Directory tree](docs/screenshots/tree.png) **Alt+F10** directory tree | ![System information](docs/screenshots/sysinfo.png) System information |
 | ![Colour schemes](docs/screenshots/colours.png) Colour schemes | ![Green screen](docs/screenshots/green.png) Green screen |
+| ![Serial terminal](docs/screenshots/terminal.png) Serial terminal | ![Colour editor](docs/screenshots/colour-editor.png) Colour editor |
 | ![Help](docs/screenshots/help.png) **F1** help | ![Command output](docs/screenshots/command.png) Command line and user screen |
 
 ## Features
@@ -43,12 +44,12 @@ The downloaded binaries are not code-signed, so macOS and Windows may warn on fi
 | Selection | Ins / Ctrl+T, select and unselect by mask (`+` `-`), invert (`*`), quick search with Alt+letters |
 | Files | View, edit, copy, rename/move, make directory, delete, attributes and timestamps, directory sizes, split and merge, print |
 | Archives | Browse like a directory, see the table below |
-| Viewers | Text, hex, CSV/TSV, dBase, XLS/XLSX/ODS, DOCX/ODT, PNG, JPEG, GIF, BMP, TIFF, WebP, PCX; external viewer |
+| Viewers | Text, hex, CSV/TSV, dBase, XLS/XLSX/ODS, DOCX/ODT, PNG, JPEG, GIF, BMP, TIFF, WebP, PCX, Lotus 1-2-3 (WK1), WordStar, WordPerfect (text); external viewer |
 | Editor | Mark, copy, move, delete blocks; search and replace; undo; keeps CRLF line endings; external editor |
 | Disk menu | Synchronise directories, format / copy / label a disk, Commander Link, disk cleanup |
 | Command line | Runs in your shell, history, insert file name, Ctrl+O user screen |
-| Tools | Find file by mask and content, directory tree, system information, terminal, user menu (F2), auto menus, extension file |
-| Setup | Confirmations, key bar, mini status, clock, path prompt, four colour schemes, saved setup |
+| Tools | Find file by mask and content, directory tree, system information, serial terminal, user menu (F2), auto menus, extension file |
+| Setup | Confirmations, key bar, mini status, clock, path prompt, four colour schemes and a colour editor, 25/50 lines (Alt+F9), saved setup |
 | Mouse | Click, double click, right click to mark, wheel, menu bar, key bar |
 
 ### Archives
@@ -61,6 +62,9 @@ The downloaded binaries are not code-signed, so macOS and Windows may warn on fi
 | GZ, BZ2, XZ (one file) | yes | yes | no |
 | RAR, LZH, CAB, ISO, CPIO | with `bsdtar` (part of Windows and macOS; `libarchive-tools` on Linux) | no | no |
 | ARJ | with `7z` installed | no | no |
+| ARC, PAK, ZOO | with `unar` installed | no | no |
+
+F5 copies and F6 moves, both into and out of archives. A move deletes nothing unless every file arrived.
 
 ### Commander Link
 
@@ -90,12 +94,12 @@ Where the original relied on DOS or on hardware of its time, this does the neare
 
 - **Format, copy and label disk** use your system's tools. The command is put on the command line for you to check
   and run; the program never runs it by itself.
-- **Terminal** puts `screen` (or `plink` on Windows) on the command line; there is no built-in modem terminal.
+- **Terminal** talks to a serial port (`/dev/ttyUSB0 115200`, `COM3 9600`); it does not dial or transfer files
+  by XMODEM.
 - **MCI Mail** is not included: the service no longer exists.
-- **43/50-line EGA/VGA modes** are your terminal's window size.
-- **Viewers** cover current formats and dBase and PCX, not Lotus 1-2-3, Paradox or old word processor files.
-- **Colours** are chosen from four schemes, not edited element by element.
-- **Archives:** ARC, PAK and ZOO are not supported, and files are copied into and out of archives, not moved.
+- **25/50 lines** asks your terminal to resize; some terminals refuse.
+- **Old formats:** there is no Paradox viewer. The Lotus 1-2-3, WordStar and WordPerfect viewers show cell values
+  and plain text, without formatting, and have only been tested on small constructed samples.
 - Copying keeps permissions and modification time, but not owner or extended attributes.
 
 ## Configuration

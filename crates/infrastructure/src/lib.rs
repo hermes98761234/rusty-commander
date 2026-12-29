@@ -6,6 +6,7 @@ mod link;
 mod local_fs;
 mod preview;
 mod print;
+mod serial;
 mod shell;
 
 pub use archive::tempdir::TempDir;
@@ -15,6 +16,7 @@ pub use link::{serve, RoutedFs};
 pub use local_fs::LocalFs;
 pub use preview::Viewers;
 pub use print::print;
+pub use serial::open_serial;
 pub use shell::{quote, run_shell};
 
 #[cfg(test)]

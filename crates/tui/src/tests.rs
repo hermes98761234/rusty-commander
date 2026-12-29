@@ -35,6 +35,10 @@ impl Host for FakeHost {
         Ok(())
     }
     fn user_screen(&mut self) {}
+    fn terminal(&mut self, _: &mut dyn rc_application::Stream) -> io::Result<()> {
+        Ok(())
+    }
+    fn toggle_lines(&mut self) {}
     fn suspend(&mut self, work: &mut dyn FnMut()) {
         work();
     }
@@ -341,4 +345,51 @@ fn table_viewer_colours_and_sync() {
 
     r.app.execute(Command::FormatDisk, &mut r.host);
     assert!(r.host.ran.is_empty(), "disk commands are never run unasked");
+}
+
+#[test]
+fn move_into_and_out_of_an_archive() {
+    let mut r = Rig::new();
+    r.select("a.txt");
+    r.key_with(KeyCode::F(5), KeyModifiers::ALT);
+    r.key(KeyCode::Enter);
+    r.key(KeyCode::Tab);
+    r.select("a.zip");
+    r.key(KeyCode::Enter);
+    r.key(KeyCode::Tab);
+    r.select("b.bin");
+    r.key(KeyCode::F(6));
+    r.key(KeyCode::Enter);
+    assert!(
+        !r.left.join("b.bin").exists() && r.app.panels[1].focus("b.bin"),
+        "moved in"
+    );
+    r.key(KeyCode::Tab);
+    r.select("b.bin");
+    r.key(KeyCode::F(6));
+    r.key(KeyCode::Enter);
+    assert!(
+        r.left.join("b.bin").exists() && !r.app.panels[1].focus("b.bin"),
+        "moved out"
+    );
+    // A skipped file keeps everything in the archive.
+    fs::write(r.left.join("a.txt"), "local").unwrap();
+    r.select("a.txt");
+    r.key(KeyCode::F(6));
+    r.key(KeyCode::Enter);
+    assert!(r.app.panels[1].focus("a.txt"));
+    assert_eq!(fs::read_to_string(r.left.join("a.txt")).unwrap(), "local");
+}
+
+#[test]
+fn colour_editor_recolours_one_element() {
+    let mut r = Rig::new();
+    r.app.execute(Command::EditColours, &mut r.host);
+    r.key(KeyCode::PageDown);
+    r.key(KeyCode::Enter);
+    r.draw();
+    let cells = r.screen.backend().buffer().content();
+    let magenta = ratatui::style::Color::Magenta;
+    assert!(cells.iter().any(|c| c.bg == magenta), "panel background changed");
+    assert!(r.app.palette.encode(0).is_some() && r.app.palette.encode(1).is_none());
 }

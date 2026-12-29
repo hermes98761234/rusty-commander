@@ -24,6 +24,9 @@ impl Previewer for Viewers {
             "odt" => office_text(data, "content.xml", "</text:p>"),
             "png" | "jpg" | "jpeg" | "gif" | "bmp" | "tif" | "tiff" | "webp" => picture(data),
             "pcx" => paintbrush(data),
+            "wk1" | "wks" => lotus(data),
+            "ws" => Ok(Preview::Text(wordstar(data))),
+            "wp" | "wp5" | "wpd" => wordperfect(data),
             _ => return None,
         })
     }
@@ -197,4 +200,85 @@ fn paintbrush(data: &[u8]) -> Result<Preview, String> {
         height,
         pixels: small.pixels().map(|p| p.0).collect(),
     })
+}
+
+/// Lotus 1-2-3 release 1 and 2: a stream of (opcode, length, body) records.
+fn lotus(data: &[u8]) -> Result<Preview, String> {
+    if data.get(..4) != Some(&[0, 0, 2, 0]) {
+        return Err("not a Lotus 1-2-3 worksheet".into());
+    }
+    let mut cells = std::collections::BTreeMap::new();
+    let mut at = 0;
+    while let Some(head) = data.get(at..at + 4) {
+        let op = u16::from_le_bytes([head[0], head[1]]);
+        let len = u16::from_le_bytes([head[2], head[3]]) as usize;
+        let Some(body) = data.get(at + 4..at + 4 + len) else {
+            break;
+        };
+        at += 4 + len;
+        if op == 1 {
+            break;
+        }
+        // Cell records: format byte, column, row, value.
+        let Some(value) = body.get(5..) else { continue };
+        let text = match op {
+            0x0d if value.len() >= 2 => i16::from_le_bytes([value[0], value[1]]).to_string(),
+            0x0e | 0x10 if value.len() >= 8 => {
+                f64::from_le_bytes(value[..8].try_into().unwrap_or_default()).to_string()
+            }
+            // A label starts with its alignment character and ends with NUL.
+            0x0f => String::from_utf8_lossy(value.get(1..).unwrap_or_default())
+                .trim_end_matches('\0')
+                .to_string(),
+            _ => continue,
+        };
+        let column = u16::from_le_bytes([body[1], body[2]]) as usize;
+        let row = u16::from_le_bytes([body[3], body[4]]) as usize;
+        if row < ROWS && column < 256 {
+            cells.insert((row, column), text);
+        }
+    }
+    let width = cells.keys().map(|k| k.1 + 1).max().ok_or("the worksheet is empty")?;
+    let height = cells.keys().map(|k| k.0 + 1).max().unwrap_or(0);
+    let row = |r| {
+        (0..width)
+            .map(|c| cells.get(&(r, c)).cloned().unwrap_or_default())
+            .collect()
+    };
+    Ok(Preview::Table((0..height).map(row).collect()))
+}
+
+/// WordStar marks word ends with the high bit and formats with control codes.
+fn wordstar(data: &[u8]) -> String {
+    data.iter()
+        .take_while(|&&b| b != 0x1a)
+        .map(|&b| (b & 0x7f) as char)
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
+}
+
+/// WordPerfect 5 and later: the text starts at the offset in the header; formatting
+/// functions are bracketed by their code byte at both ends.
+fn wordperfect(data: &[u8]) -> Result<Preview, String> {
+    if data.get(..4) != Some(b"\xffWPC") {
+        return Err("not a WordPerfect 5 or later document".into());
+    }
+    let start = data
+        .get(4..8)
+        .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize);
+    let mut bytes = data.get(start..).ok_or("damaged document")?.iter().copied();
+    let mut out = String::new();
+    while let Some(b) = bytes.next() {
+        match b {
+            0x0a | 0x0d => out.push('\n'),
+            0x0b | 0x0c | 0x80 | 0x8c => out.push(' '),
+            0x20..=0x7e => out.push(b as char),
+            0xc0..=0xfe => {
+                // Skip to the closing copy of the function code.
+                bytes.by_ref().find(|&c| c == b);
+            }
+            _ => {}
+        }
+    }
+    Ok(Preview::Text(out))
 }

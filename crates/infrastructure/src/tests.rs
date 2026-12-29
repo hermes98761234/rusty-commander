@@ -408,3 +408,30 @@ fn reads_through_bsdtar() {
     assert_eq!((n, read(&out.join("d/f"))), (1, "external".into()));
     assert!(!Archives.writable("x.cpio"));
 }
+
+#[test]
+fn legacy_documents() {
+    use rc_domain::Preview;
+    let record = |op: u16, body: &[u8]| [&op.to_le_bytes()[..], &(body.len() as u16).to_le_bytes(), body].concat();
+    let mut wk1 = record(0, &[4, 4]);
+    wk1[0..4].copy_from_slice(&[0, 0, 2, 0]);
+    wk1.extend(record(0x0f, b"\xff\0\0\0\0'Total\0"));
+    wk1.extend(record(0x0d, &[0xff, 1, 0, 0, 0, 42, 0]));
+    wk1.extend(record(1, &[]));
+    assert_eq!(
+        Viewers.preview("a.wk1", &wk1),
+        Some(Ok(Preview::Table(vec![vec!["Total".into(), "42".into()]])))
+    );
+    assert_eq!(
+        Viewers.preview("a.ws", b"Hell\xef \x02bold\x02\r\n\x1a\x1a"),
+        Some(Ok(Preview::Text("Hello bold\n".into())))
+    );
+    let mut wp = b"\xffWPC".to_vec();
+    wp.extend(16u32.to_le_bytes());
+    wp.resize(16, 0);
+    wp.extend(b"Dear\x80Sir\xc3\x01\x02\xc3!\x0a");
+    assert_eq!(
+        Viewers.preview("a.wp", &wp),
+        Some(Ok(Preview::Text("Dear Sir!\n".into())))
+    );
+}
