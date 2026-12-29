@@ -14,6 +14,7 @@ use rc_infrastructure::{open_serial, print, quote, Settings, TempDir};
 
 use crate::app::{file_name, Action, App, Dialog, Host, Pick, Screen};
 use crate::command::{Command, HELP, LEFT, MENU_TITLES, RIGHT};
+use crate::disks::DiskOp;
 use crate::theme::{Theme, ELEMENTS};
 use crate::views::{Editor, Tree, Viewer};
 
@@ -324,9 +325,9 @@ impl App {
             C::ToggleConfirmExit => self.options.confirm_exit = !self.options.confirm_exit,
             C::SaveSetup => self.save_setup(),
             C::Sync => self.ask_sync(host),
-            C::FormatDisk => self.prepare_disk_command("format"),
-            C::CopyDisk => self.prepare_disk_command("copy"),
-            C::LabelDisk => self.prepare_disk_command("label"),
+            C::FormatDisk => self.pick_disk(DiskOp::Format),
+            C::CopyDisk => self.pick_disk(DiskOp::CopyFrom),
+            C::LabelDisk => self.pick_disk(DiskOp::Label),
             C::Terminal => {
                 let device = if cfg!(windows) { "COM1" } else { "/dev/ttyUSB0" };
                 let prompt = "Serial device and speed (Ctrl+] leaves the terminal):";
@@ -646,34 +647,6 @@ impl App {
         });
     }
 
-    /// Disk tools are the system's own. They are put on the command line, never run unasked.
-    fn prepare_disk_command(&mut self, what: &str) {
-        let command = if cfg!(windows) {
-            match what {
-                "format" => "format ?: /FS:FAT32 /Q",
-                "copy" => r"robocopy ?:\ ?:\ /E",
-                _ => "label ?: NAME",
-            }
-        } else if cfg!(target_os = "macos") {
-            match what {
-                "format" => "diskutil eraseDisk FAT32 NAME /dev/diskN",
-                "copy" => "sudo dd if=/dev/rdiskN of=/dev/rdiskM bs=4m",
-                _ => "diskutil rename /dev/diskNsM NAME",
-            }
-        } else {
-            match what {
-                "format" => "sudo mkfs.vfat -n NAME /dev/sdXN",
-                "copy" => "sudo dd if=/dev/sdX of=/dev/sdY bs=4M status=progress",
-                _ => "sudo fatlabel /dev/sdXN NAME",
-            }
-        };
-        self.cmd.set(command);
-        self.message(
-            "Check before running",
-            "The command is on the command line. Nothing has run yet.\nPut the right device name in it, then press Enter.",
-        );
-    }
-
     fn system_info(&mut self) {
         let mut text = format!(
             "Rusty Commander {}\nSystem: {} {}\nProcessors: {}\n",
@@ -822,6 +795,11 @@ impl App {
         match pick {
             Pick::Drive(side) => self.chdir(side, PathBuf::from(item), None),
             Pick::History => self.cmd.set(&item),
+            Pick::Disk(op, found) => {
+                if let Some(disk) = found.get(index) {
+                    self.disk_picked(op, disk.clone());
+                }
+            }
             Pick::Colour => self.theme = Theme::ALL.get(index).copied().unwrap_or_default(),
             Pick::Found(paths) => {
                 if let Some(p) = paths.get(index) {
@@ -934,9 +912,11 @@ impl App {
             },
             Action::Terminal => match open_serial(&value) {
                 Ok(mut line) => {
-                    if let Err(e) = host.terminal(line.as_mut()) {
+                    if let Err(e) = host.terminal(line.as_mut(), &self.panel().path) {
                         self.error(e);
                     }
+                    // A transfer may have added files.
+                    self.reload();
                 }
                 Err(e) => self.error(e),
             },
@@ -954,6 +934,10 @@ impl App {
                 self.panels[self.active].clear_selection();
                 self.finish(result);
             }
+            action @ (Action::DiskLabel(_)
+            | Action::DiskFormatName(_)
+            | Action::DiskFormat(..)
+            | Action::DiskCopy(..)) => self.disk_action(action, &value, host),
             Action::ViewerProgram => self.viewer_program = value.trim().to_string(),
             Action::EditorProgram => self.editor_program = value.trim().to_string(),
             Action::Transfer { sources, move_files } => {

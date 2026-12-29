@@ -22,6 +22,8 @@ The downloaded binaries are not code-signed, so macOS and Windows may warn on fi
 
 ## Screenshots
 
+All show demo data; the disk list is a sample one, not real hardware.
+
 | | |
 |---|---|
 | ![Pull-down menu](docs/screenshots/menu.png) **F9** pull-down menus | ![Disk menu](docs/screenshots/diskmenu.png) Disk menu |
@@ -34,6 +36,7 @@ The downloaded binaries are not code-signed, so macOS and Windows may warn on fi
 | ![Directory tree](docs/screenshots/tree.png) **Alt+F10** directory tree | ![System information](docs/screenshots/sysinfo.png) System information |
 | ![Colour schemes](docs/screenshots/colours.png) Colour schemes | ![Green screen](docs/screenshots/green.png) Green screen |
 | ![Serial terminal](docs/screenshots/terminal.png) Serial terminal | ![Colour editor](docs/screenshots/colour-editor.png) Colour editor |
+| ![Paradox table](docs/screenshots/paradox.png) Paradox table | ![Removable disks](docs/screenshots/disks.png) Format diskette |
 | ![Help](docs/screenshots/help.png) **F1** help | ![Command output](docs/screenshots/command.png) Command line and user screen |
 
 ## Features
@@ -44,7 +47,7 @@ The downloaded binaries are not code-signed, so macOS and Windows may warn on fi
 | Selection | Ins / Ctrl+T, select and unselect by mask (`+` `-`), invert (`*`), quick search with Alt+letters |
 | Files | View, edit, copy, rename/move, make directory, delete, attributes and timestamps, directory sizes, split and merge, print |
 | Archives | Browse like a directory, see the table below |
-| Viewers | Text, hex, CSV/TSV, dBase, XLS/XLSX/ODS, DOCX/ODT, PNG, JPEG, GIF, BMP, TIFF, WebP, PCX, Lotus 1-2-3 (WK1), WordStar, WordPerfect (text); external viewer |
+| Viewers | Text, hex, CSV/TSV, dBase, XLS/XLSX/ODS, DOCX/ODT, PNG, JPEG, GIF, BMP, TIFF, WebP, PCX, Paradox, Lotus 1-2-3 (WK1), WordStar, WordPerfect (text); external viewer |
 | Editor | Mark, copy, move, delete blocks; search and replace; undo; keeps CRLF line endings; external editor |
 | Disk menu | Synchronise directories, format / copy / label a disk, Commander Link, disk cleanup |
 | Command line | Runs in your shell, history, insert file name, Ctrl+O user screen |
@@ -92,13 +95,15 @@ On macOS, set the terminal to send Option as Meta for the Alt shortcuts.
 
 Where the original relied on DOS or on hardware of its time, this does the nearest modern thing or nothing:
 
-- **Format, copy and label disk** use your system's tools. The command is put on the command line for you to check
-  and run; the program never runs it by itself.
-- **Terminal** talks to a serial port (`/dev/ttyUSB0 115200`, `COM3 9600`); it does not dial or transfer files
-  by XMODEM.
+- **Terminal** talks to a serial port (`/dev/ttyUSB0 115200`, `COM3 9600`) and transfers files with XMODEM
+  (PgUp sends, PgDn receives). It does not dial.
+- **Format, copy and label disk** work on removable disks only, ask you to type `YES` before erasing, and on Linux
+  need write access to the device (usually root) with the disk unmounted. Format makes FAT32/FAT16. On Windows,
+  copy disk copies files, not sectors.
 - **MCI Mail** is not included: the service no longer exists.
 - **25/50 lines** asks your terminal to resize; some terminals refuse.
-- **Old formats:** there is no Paradox viewer. The Lotus 1-2-3, WordStar and WordPerfect viewers show cell values
+- **Old formats:** password-protected Paradox tables are not opened, and memo text kept in `.MB` files is
+  shown only in part. The Lotus 1-2-3, WordStar and WordPerfect viewers show cell values
   and plain text, without formatting, and have only been tested on small constructed samples.
 - Copying keeps permissions and modification time, but not owner or extended attributes.
 
@@ -160,7 +165,12 @@ cargo test     # unit, file-system and key-press tests
 cargo clippy --all-targets -- -D warnings
 ```
 
+`cargo test` covers the domain, the adapters and the whole UI. The XMODEM tests use `sx`/`rx` from `lrzsz`, the
+disk tests format image files (`dosfstools`), and the Paradox samples in `testdata/` are written by `pxlib`.
+`tests-ssh/run.sh` runs Commander Link over real SSH to a container.
+
 ## Licence and trademarks
 
 MIT. An independent project, not affiliated with or endorsed by the owners of the *Norton* trademark;
 no code or assets from the original program are used.
+

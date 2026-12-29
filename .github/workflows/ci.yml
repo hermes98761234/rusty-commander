@@ -16,8 +16,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup component add rustfmt clippy
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libarchive-tools
+        run: sudo apt-get update && sudo apt-get install -y libarchive-tools lrzsz dosfstools
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - if: runner.os == 'Linux'
+        name: Commander Link over real SSH
+        run: tests-ssh/run.sh
       - run: cargo run --locked -- --version

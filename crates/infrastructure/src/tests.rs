@@ -435,3 +435,255 @@ fn legacy_documents() {
         Some(Ok(Preview::Text("Dear Sir!\n".into())))
     );
 }
+
+#[test]
+fn paradox_tables_written_by_pxlib() {
+    use rc_domain::Preview;
+    let table = |name: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(name);
+        match Viewers.preview(name, &fs::read(path).unwrap()) {
+            Some(Ok(Preview::Table(rows))) => rows,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        table("sample.db"),
+        [
+            vec!["Name", "Qty", "Total", "Price", "Cost", "Ok", "Day", "At"],
+            vec![
+                "Keyboard",
+                "14",
+                "70000",
+                "24.5",
+                "-3.25",
+                "true",
+                "2026-12-29",
+                "13:05:09"
+            ],
+            vec![
+                "Monitor",
+                "-6",
+                "-1",
+                "-189",
+                "1000000",
+                "false",
+                "1999-01-01",
+                "00:00:00"
+            ],
+            vec!["", "", "", "", "", "", "", ""],
+        ]
+    );
+    // 500 records span many blocks of the chain.
+    let many = table("many.db");
+    assert_eq!(many.len(), 501);
+    assert_eq!(many[500], ["500", "row 500"]);
+    assert!(Viewers.preview("x.db", b"SQLite format 3\0").is_none());
+}
+
+#[test]
+fn disk_lists_offer_removable_media_only() {
+    use crate::disk::{parse_diskutil, parse_lsblk, parse_volumes};
+    let row = |path: &str, parent: &str, rm: u8, tran: &str, kind: &str, mount: &str| {
+        format!("PATH=\"{path}\" PKNAME=\"{parent}\" RM=\"{rm}\" TRAN=\"{tran}\" SIZE=\"1000\" TYPE=\"{kind}\" MOUNTPOINT=\"{mount}\" FSTYPE=\"vfat\" MODEL=\"M\"")
+    };
+    let text = [
+        row("/dev/sda", "", 0, "sata", "disk", ""),
+        row("/dev/sda1", "sda", 0, "", "part", "/"),
+        // A system running from USB must not offer its own disk.
+        row("/dev/sdb", "", 0, "usb", "disk", ""),
+        row("/dev/sdb1", "sdb", 0, "", "part", "/boot/efi"),
+        row("/dev/sdc", "", 1, "usb", "disk", ""),
+        row("/dev/sdc1", "sdc", 0, "", "part", "/media/stick"),
+        row("/dev/sr0", "", 1, "sata", "rom", ""),
+        row("/dev/loop0", "", 0, "", "loop", ""),
+        row("/dev/sdd", "", 0, "sata", "disk", ""),
+    ]
+    .join("\n");
+    let found: Vec<_> = parse_lsblk(&text)
+        .into_iter()
+        .map(|d| (d.device, d.mounted, d.whole))
+        .collect();
+    assert_eq!(
+        found,
+        [("/dev/sdc".into(), true, true), ("/dev/sdc1".into(), true, false)]
+    );
+
+    let mac = "/dev/disk4 (external, physical):\n   #:  TYPE NAME  SIZE  IDENTIFIER\n   0: FDisk_partition_scheme *32.0 GB disk4\n   1: DOS_FAT_32 STICK 31.9 GB disk4s1\n";
+    let found = parse_diskutil(mac);
+    assert_eq!(
+        (found[0].device.as_str(), found[0].whole, found[0].size),
+        ("/dev/disk4", true, 32_000_000_000)
+    );
+    assert_eq!((found[1].device.as_str(), found[1].whole), ("/dev/disk4s1", false));
+
+    assert_eq!(parse_volumes("E|2048|STICK|FAT32\r\n|0||\r\n")[0].device, "E:");
+}
+
+/// The real formatters and the raw copy, run on image files instead of devices.
+#[cfg(target_os = "linux")]
+#[test]
+fn format_label_and_copy_image_files() {
+    use crate::SystemDisks;
+    use rc_application::{Disk, DiskTool};
+    let t = tempfile::tempdir().unwrap();
+    let image = |name: &str| {
+        let path = t.path().join(name);
+        fs::File::create(&path).unwrap().set_len(8 << 20).unwrap();
+        Disk {
+            device: path.display().to_string(),
+            size: 8 << 20,
+            model: String::new(),
+            filesystem: "vfat".into(),
+            mounted: false,
+            whole: true,
+        }
+    };
+    let (a, b) = (image("a.img"), image("b.img"));
+    for bad in ["", "-x", "a'b", "waytoolongname"] {
+        assert!(SystemDisks.format(&a, bad).is_err(), "{bad}");
+    }
+    match SystemDisks.format(&a, "FIRST") {
+        Err(e) if std::env::var_os("CI").is_none() && e.to_string().contains("cannot run") => return,
+        other => other.unwrap(),
+    }
+    SystemDisks.label(&a, "SECOND").unwrap();
+    SystemDisks.copy(&a, &b, &mut |_| true).unwrap();
+    let copied = fs::read(&b.device).unwrap();
+    assert_eq!(copied, fs::read(&a.device).unwrap());
+    assert!(copied.windows(6).any(|w| w == b"SECOND"));
+    let small = Disk { size: 1, ..b.clone() };
+    assert!(SystemDisks.copy(&a, &small, &mut |_| true).is_err());
+}
+
+#[cfg(unix)]
+mod xmodem {
+    use std::fs;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use rc_application::{xmodem_receive, xmodem_send};
+
+    fn pair() -> (UnixStream, UnixStream) {
+        let (a, b) = UnixStream::pair().unwrap();
+        for s in [&a, &b] {
+            s.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        }
+        (a, b)
+    }
+
+    fn payload() -> Vec<u8> {
+        (0..40_000u32).map(|i| (i * 7) as u8).collect()
+    }
+
+    fn padded(mut v: Vec<u8>) -> Vec<u8> {
+        v.resize(v.len().div_ceil(128) * 128, 0x1a);
+        v
+    }
+
+    #[test]
+    fn our_sender_to_our_receiver() {
+        let (mut a, mut b) = pair();
+        let sender = std::thread::spawn(move || xmodem_send(&mut a, &mut payload().as_slice(), &mut |_| true));
+        let mut got = Vec::new();
+        xmodem_receive(&mut b, &mut got, &mut |_| true).unwrap();
+        assert_eq!(sender.join().unwrap().unwrap(), 40_000);
+        assert_eq!(got, padded(payload()));
+    }
+
+    /// Against `sx` and `rx` from lrzsz, an independent implementation.
+    fn peer(program: &str, args: &[&str], line: UnixStream, dir: &std::path::Path) -> Option<std::process::Child> {
+        line.set_read_timeout(None).unwrap();
+        let other: OwnedFd = line.try_clone().unwrap().into();
+        let child = Command::new(program)
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::from(OwnedFd::from(line)))
+            .stdout(Stdio::from(other))
+            .stderr(Stdio::null())
+            .spawn();
+        match child {
+            Ok(c) => Some(c),
+            Err(e) => {
+                assert!(
+                    std::env::var_os("CI").is_none() || cfg!(target_os = "macos"),
+                    "{program}: {e}"
+                );
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn interoperates_with_lrzsz() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("in"), payload()).unwrap();
+        for (program, args) in [("sx", vec!["in"]), ("sx", vec!["-k", "in"])] {
+            let (mut mine, theirs) = pair();
+            let Some(mut child) = peer(program, &args, theirs, t.path()) else {
+                return;
+            };
+            let mut got = Vec::new();
+            xmodem_receive(&mut mine, &mut got, &mut |_| true).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(&got[..40_000], payload(), "{args:?}");
+        }
+        for args in [vec!["-c", "out-crc"], vec!["out-sum"]] {
+            let (mut mine, theirs) = pair();
+            let Some(mut child) = peer("rx", &args, theirs, t.path()) else {
+                return;
+            };
+            xmodem_send(&mut mine, &mut payload().as_slice(), &mut |_| true).unwrap();
+            assert!(child.wait().unwrap().success());
+            let got = fs::read(t.path().join(args[args.len() - 1])).unwrap();
+            assert_eq!(got, padded(payload()), "{args:?}");
+        }
+    }
+}
+
+/// Commander Link over a real SSH connection to another host; see `tests-ssh/run.sh`.
+#[test]
+fn commander_link_over_ssh() {
+    use rc_application::{FileSystem, Link};
+    let Ok(host) = std::env::var("RCMD_TEST_HOST") else {
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let linked = RoutedFs::default();
+    linked.connect(&host).unwrap();
+    let far = linked.root().join("tmp/link-test");
+    let mut obs = Answer(Overwrite::All);
+    let near = t.path().join("src");
+    fs::create_dir_all(near.join("sub")).unwrap();
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(near.join("sub/big"), &big).unwrap();
+    fs::write(near.join("note"), "over the wire").unwrap();
+    transfer(
+        &linked,
+        Transfer {
+            sources: std::slice::from_ref(&near),
+            dest: &far,
+            move_files: false,
+            confirm_overwrite: true,
+        },
+        &mut obs,
+    )
+    .unwrap();
+    assert_eq!(linked.read(&far.join("note"), 100).unwrap().0, b"over the wire");
+    assert_eq!(dir_size(&linked, &far, &mut obs), Some((3_000_013, 2)));
+    let back = t.path().join("back");
+    transfer(
+        &linked,
+        Transfer {
+            sources: std::slice::from_ref(&far),
+            dest: &back,
+            move_files: true,
+            confirm_overwrite: true,
+        },
+        &mut obs,
+    )
+    .unwrap();
+    assert_eq!(fs::read(back.join("sub/big")).unwrap(), big);
+    assert!(linked.stat(&far).is_none(), "moved off the other host");
+}

@@ -6,13 +6,14 @@ use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use rc_application::{archive_children, Archiver, FileSystem, Link, Observer, Previewer, Stream};
+use rc_application::{archive_children, Archiver, Disk, DiskTool, FileSystem, Link, Observer, Previewer, Stream};
 use rc_domain::{
     association_for, expand_placeholders, ArchiveLocation, CommandLine, Entry, MenuItem, Panel, SortMode, ViewMode,
 };
 use rc_infrastructure::{quote, Settings};
 
 use crate::command::{menu, Command, LEFT, MENU_TITLES, RIGHT};
+use crate::disks::DiskOp;
 use crate::theme::{Palette, Theme};
 use crate::views::{Editor, Tree, Viewer};
 
@@ -27,7 +28,8 @@ pub trait Host: Observer {
     /// Leaves the panels while `work` runs, so that it can ask for a password.
     fn suspend(&mut self, work: &mut dyn FnMut());
     /// Talks to a serial line until Ctrl+].
-    fn terminal(&mut self, line: &mut dyn Stream) -> io::Result<()>;
+    /// File transfers started from the terminal use paths relative to `dir`.
+    fn terminal(&mut self, line: &mut dyn Stream, dir: &Path) -> io::Result<()>;
     /// Asks the terminal to switch between 25 and 50 lines.
     fn toggle_lines(&mut self);
 }
@@ -83,6 +85,10 @@ pub enum Action {
     ViewerProgram,
     EditorProgram,
     Terminal,
+    DiskLabel(Disk),
+    DiskFormatName(Disk),
+    DiskFormat(Disk, String),
+    DiskCopy(Disk, Disk),
     ArchiveMoveIn {
         sources: Vec<PathBuf>,
         base: PathBuf,
@@ -98,6 +104,7 @@ pub enum Pick {
     Found(Vec<PathBuf>),
     UserMenu(Vec<MenuItem>, Option<PathBuf>),
     Colour,
+    Disk(DiskOp, Vec<Disk>),
 }
 
 pub enum Dialog {
@@ -153,6 +160,7 @@ pub struct Options {
 pub struct App {
     pub fs: Box<dyn FileSystem>,
     pub archiver: Box<dyn Archiver>,
+    pub disks: Box<dyn DiskTool>,
     pub link: Box<dyn Link>,
     pub viewers: Box<dyn Previewer>,
     pub theme: Theme,
@@ -190,6 +198,7 @@ impl App {
         archiver: Box<dyn Archiver>,
         link: Box<dyn Link>,
         viewers: Box<dyn Previewer>,
+        disks: Box<dyn DiskTool>,
         config: PathBuf,
         paths: [PathBuf; 2],
     ) -> App {
@@ -208,6 +217,7 @@ impl App {
         let mut app = App {
             fs,
             archiver,
+            disks,
             link,
             viewers,
             theme: Theme::ALL

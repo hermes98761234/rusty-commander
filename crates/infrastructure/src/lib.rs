@@ -2,6 +2,7 @@
 
 mod archive;
 mod config;
+mod disk;
 mod link;
 mod local_fs;
 mod preview;
@@ -12,6 +13,7 @@ mod shell;
 pub use archive::tempdir::TempDir;
 pub use archive::Archives;
 pub use config::{config_dir, Settings};
+pub use disk::SystemDisks;
 pub use link::{serve, RoutedFs};
 pub use local_fs::LocalFs;
 pub use preview::Viewers;

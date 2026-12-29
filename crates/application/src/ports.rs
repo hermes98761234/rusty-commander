@@ -123,3 +123,24 @@ pub trait Previewer {
     /// `None` when the format is not recognised.
     fn preview(&self, name: &str, data: &[u8]) -> Option<Result<Preview, String>>;
 }
+
+/// A removable disk or a partition on one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Disk {
+    /// `/dev/sdb`, `/dev/disk4` or `E:`.
+    pub device: String,
+    pub size: u64,
+    pub model: String,
+    pub filesystem: String,
+    pub mounted: bool,
+    pub whole: bool,
+}
+
+/// The Disk menu. `disks` returns removable media only.
+pub trait DiskTool {
+    fn disks(&self) -> io::Result<Vec<Disk>>;
+    fn format(&self, disk: &Disk, label: &str) -> io::Result<()>;
+    fn label(&self, disk: &Disk, label: &str) -> io::Result<()>;
+    /// Sector-for-sector copy. `Unsupported` where only files can be copied.
+    fn copy(&self, from: &Disk, to: &Disk, progress: &mut dyn FnMut(u64) -> bool) -> io::Result<()>;
+}

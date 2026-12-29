@@ -35,7 +35,7 @@ impl Host for FakeHost {
         Ok(())
     }
     fn user_screen(&mut self) {}
-    fn terminal(&mut self, _: &mut dyn rc_application::Stream) -> io::Result<()> {
+    fn terminal(&mut self, _: &mut dyn rc_application::Stream, _: &std::path::Path) -> io::Result<()> {
         Ok(())
     }
     fn toggle_lines(&mut self) {}
@@ -66,6 +66,7 @@ impl Rig {
             Box::new(Archives),
             Box::new(RoutedFs::default()),
             Box::new(Viewers),
+            Box::new(FakeDisks::default()),
             dir.path().join("config"),
             [left.clone(), right.clone()],
         );
@@ -392,4 +393,70 @@ fn colour_editor_recolours_one_element() {
     let magenta = ratatui::style::Color::Magenta;
     assert!(cells.iter().any(|c| c.bg == magenta), "panel background changed");
     assert!(r.app.palette.encode(0).is_some() && r.app.palette.encode(1).is_none());
+}
+
+/// Two removable disks; records what was done to them.
+#[derive(Clone, Default)]
+struct FakeDisks(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+impl rc_application::DiskTool for FakeDisks {
+    fn disks(&self) -> io::Result<Vec<rc_application::Disk>> {
+        let disk = |device: &str, whole| rc_application::Disk {
+            device: device.into(),
+            size: 1000,
+            model: "Stick".into(),
+            filesystem: "vfat".into(),
+            mounted: false,
+            whole,
+        };
+        Ok(vec![
+            disk("/dev/sdx", true),
+            disk("/dev/sdx1", false),
+            disk("/dev/sdy", true),
+        ])
+    }
+    fn format(&self, d: &rc_application::Disk, label: &str) -> io::Result<()> {
+        self.0.borrow_mut().push(format!("format {} {label}", d.device));
+        Ok(())
+    }
+    fn label(&self, d: &rc_application::Disk, label: &str) -> io::Result<()> {
+        self.0.borrow_mut().push(format!("label {} {label}", d.device));
+        Ok(())
+    }
+    fn copy(
+        &self,
+        a: &rc_application::Disk,
+        b: &rc_application::Disk,
+        _: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<()> {
+        self.0.borrow_mut().push(format!("copy {} {}", a.device, b.device));
+        Ok(())
+    }
+}
+
+#[test]
+fn disks_are_erased_only_after_typing_yes() {
+    let mut r = Rig::new();
+    let disks = FakeDisks::default();
+    r.app.disks = Box::new(disks.clone());
+    let text = |r: &mut Rig, s: &str| s.chars().for_each(|c| r.key(KeyCode::Char(c)));
+    // Plain Enter at the confirmation does nothing.
+    r.app.execute(Command::FormatDisk, &mut r.host);
+    r.key(KeyCode::Enter);
+    r.key(KeyCode::Enter);
+    r.key(KeyCode::Enter);
+    assert!(disks.0.borrow().is_empty());
+    r.app.execute(Command::FormatDisk, &mut r.host);
+    r.key(KeyCode::Enter);
+    r.key(KeyCode::Enter);
+    text(&mut r, "YES");
+    r.key(KeyCode::Enter);
+    r.key(KeyCode::Esc);
+    // The destination list leaves out the source and its partitions, so only sdy remains.
+    r.app.execute(Command::CopyDisk, &mut r.host);
+    r.key(KeyCode::Enter);
+    r.key(KeyCode::Enter);
+    text(&mut r, "YES");
+    r.key(KeyCode::Enter);
+    assert_eq!(*disks.0.borrow(), ["format /dev/sdx DISK", "copy /dev/sdx /dev/sdy"]);
 }

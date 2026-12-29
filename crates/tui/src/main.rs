@@ -3,6 +3,7 @@
 mod actions;
 mod app;
 mod command;
+mod disks;
 mod theme;
 mod ui;
 mod views;
@@ -22,8 +23,8 @@ use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, size, EnterAlternateScreen, LeaveAlternateScreen, SetSize,
 };
 use ratatui::DefaultTerminal;
-use rc_application::{Observer, Overwrite, Stream};
-use rc_infrastructure::{config_dir, run_shell, serve, Archives, RoutedFs, Settings, Viewers};
+use rc_application::{xmodem_receive, xmodem_send, Observer, Overwrite, Stream};
+use rc_infrastructure::{config_dir, run_shell, serve, Archives, RoutedFs, Settings, SystemDisks, Viewers};
 
 use app::{App, Host};
 
@@ -137,9 +138,9 @@ impl Observer for TerminalHost<'_> {
 }
 
 impl Host for TerminalHost<'_> {
-    fn terminal(&mut self, line: &mut dyn Stream) -> io::Result<()> {
+    fn terminal(&mut self, line: &mut dyn Stream, dir: &Path) -> io::Result<()> {
         execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
-        let result = session(line);
+        let result = session(line, dir);
         execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
         self.terminal.clear()?;
         result
@@ -192,8 +193,9 @@ impl Host for TerminalHost<'_> {
 }
 
 /// The serial terminal: keys go to the line, its bytes go to the screen.
-fn session(line: &mut dyn Stream) -> io::Result<()> {
-    print!("Connected. Ctrl+] returns to the commander.\r\n");
+/// PgUp sends a file and PgDn receives one, both by XMODEM.
+fn session(line: &mut dyn Stream, dir: &Path) -> io::Result<()> {
+    print!("Connected. PgUp sends a file, PgDn receives one (XMODEM). Ctrl+] returns.\r\n");
     let mut out = stdout();
     let mut buffer = [0u8; 1024];
     loop {
@@ -225,10 +227,71 @@ fn session(line: &mut dyn Stream) -> io::Result<()> {
             KeyCode::Down => b"\x1b[B".to_vec(),
             KeyCode::Right => b"\x1b[C".to_vec(),
             KeyCode::Left => b"\x1b[D".to_vec(),
+            KeyCode::PageUp | KeyCode::PageDown => {
+                xmodem(line, dir, key.code == KeyCode::PageUp)?;
+                continue;
+            }
             _ => continue,
         };
         line.write_all(&bytes)?;
     }
+}
+
+/// Reads a line on the plain terminal screen; `None` on Esc.
+fn ask(prompt: &str) -> io::Result<Option<String>> {
+    let mut out = stdout();
+    let mut typed = String::new();
+    write!(out, "\r\n{prompt}")?;
+    loop {
+        out.flush()?;
+        let Event::Key(key) = event::read()? else { continue };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match key.code {
+            KeyCode::Esc => return Ok(None),
+            KeyCode::Enter => return Ok((!typed.is_empty()).then_some(typed)),
+            KeyCode::Backspace if typed.pop().is_some() => write!(out, "\x08 \x08")?,
+            KeyCode::Char(c) => {
+                typed.push(c);
+                write!(out, "{c}")?;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn xmodem(line: &mut dyn Stream, dir: &Path, send: bool) -> io::Result<()> {
+    let prompt = if send {
+        "File to send: "
+    } else {
+        "Save received file as: "
+    };
+    let Some(name) = ask(prompt)? else { return Ok(()) };
+    let path = dir.join(name);
+    print!("\r\nTransferring; Esc cancels.\r\n");
+    let mut progress = |done: u64| {
+        print!("\r{done} bytes");
+        let _ = stdout().flush();
+        let esc = event::poll(Duration::ZERO).unwrap_or(false)
+            && matches!(event::read(), Ok(Event::Key(k)) if k.code == KeyCode::Esc);
+        !esc
+    };
+    let result = if send {
+        std::fs::File::open(&path).and_then(|mut f| xmodem_send(line, &mut f, &mut progress))
+    } else {
+        // Never overwrites, and leaves no half-received file behind.
+        std::fs::File::create_new(&path).and_then(|mut f| {
+            xmodem_receive(line, &mut f, &mut progress).inspect_err(|_| {
+                let _ = std::fs::remove_file(&path);
+            })
+        })
+    };
+    match result {
+        Ok(n) => print!("\r\nDone: {n} bytes.\r\n"),
+        Err(e) => print!("\r\nTransfer failed: {e}\r\n"),
+    }
+    stdout().flush()
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
@@ -302,6 +365,7 @@ fn main() -> io::Result<()> {
         Box::new(Archives),
         Box::new(files),
         Box::new(Viewers),
+        Box::new(SystemDisks),
         config,
         [left, right],
     );

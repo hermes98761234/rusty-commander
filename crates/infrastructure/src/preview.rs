@@ -15,7 +15,12 @@ pub struct Viewers;
 impl Previewer for Viewers {
     fn preview(&self, name: &str, data: &[u8]) -> Option<Result<Preview, String>> {
         let ext = name.rsplit_once('.')?.1.to_lowercase();
+        // `.db` is many things; only answer for files that have a Paradox header.
+        if ext == "db" && !is_paradox(data) {
+            return None;
+        }
         Some(match ext.as_str() {
+            "db" => paradox(data),
             "csv" => Ok(Preview::Table(delimited(data, b','))),
             "tsv" => Ok(Preview::Table(delimited(data, b'\t'))),
             "dbf" => dbf(data),
@@ -281,4 +286,153 @@ fn wordperfect(data: &[u8]) -> Result<Preview, String> {
         }
     }
     Ok(Preview::Text(out))
+}
+
+fn word(data: &[u8], at: usize) -> usize {
+    data.get(at..at + 2)
+        .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as usize)
+}
+
+fn long(data: &[u8], at: usize) -> usize {
+    data.get(at..at + 4)
+        .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+}
+
+fn is_paradox(data: &[u8]) -> bool {
+    let (record, header) = (word(data, 0), word(data, 2));
+    let (kind, block_kb) = (data.get(4), data.get(5).copied().unwrap_or(0));
+    record > 0
+        && header >= 0x800
+        && header % 0x400 == 0
+        && matches!(kind, Some(0 | 2))
+        && (1..=32).contains(&block_kb)
+}
+
+/// Paradox stores numbers big-endian with the sign bit flipped (negative floats fully
+/// inverted), so that they sort as bytes. All zeros means "no value".
+fn number(field: &[u8], float: bool) -> Option<[u8; 8]> {
+    if field.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let negative = field[0] & 0x80 == 0;
+    let mut bytes = [0u8; 8];
+    bytes[8 - field.len()..].copy_from_slice(field);
+    let first = 8 - field.len();
+    if float && negative {
+        bytes.iter_mut().for_each(|b| *b = !*b);
+    } else {
+        bytes[first] ^= 0x80;
+        // Sign-extend the narrower integers.
+        if bytes[first] & 0x80 != 0 {
+            bytes[..first].fill(0xff);
+        }
+    }
+    Some(bytes)
+}
+
+fn clock(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        ms / 3_600_000 % 24,
+        ms / 60_000 % 60,
+        ms / 1000 % 60
+    )
+}
+
+fn date(day: i64) -> String {
+    // Day 1 is 1 January of year 1.
+    i32::try_from(day)
+        .ok()
+        .and_then(chrono::NaiveDate::from_num_days_from_ce_opt)
+        .map_or_else(String::new, |d| d.format("%Y-%m-%d").to_string())
+}
+
+fn paradox_cell(kind: u8, field: &[u8]) -> String {
+    let text = |b: &[u8]| String::from_utf8_lossy(b.split(|&c| c == 0).next().unwrap_or_default()).into_owned();
+    let integer = |f: &[u8]| number(f, false).map(i64::from_be_bytes);
+    let float = |f: &[u8]| number(f, true).map(f64::from_be_bytes);
+    let show = |v: Option<String>| v.unwrap_or_default();
+    match kind {
+        0x01 => text(field),
+        0x02 => show(integer(field).map(date)),
+        0x03 | 0x04 | 0x16 => show(integer(field).map(|n| n.to_string())),
+        0x05 | 0x06 => show(float(field).map(|n| n.to_string())),
+        0x09 => match field.first() {
+            Some(0x81) => "true".into(),
+            Some(0x80) => "false".into(),
+            _ => String::new(),
+        },
+        0x14 => show(integer(field).map(|ms| clock(ms.max(0) as u64))),
+        0x15 => show(float(field).map(|ms| {
+            let ms = ms.max(0.0) as u64;
+            format!("{} {}", date((ms / 86_400_000) as i64), clock(ms % 86_400_000))
+        })),
+        // Memo and BLOB text lives in the .MB file; the record keeps the first bytes.
+        0x0c | 0x0e => format!("{}…", text(&field[..field.len().saturating_sub(10)])),
+        0x0d | 0x0f | 0x10 => "(binary)".into(),
+        0x17 => "(BCD)".into(),
+        _ => field.iter().map(|b| format!("{b:02X}")).collect(),
+    }
+}
+
+/// Borland Paradox 3 to 7 tables.
+fn paradox(data: &[u8]) -> Result<Preview, String> {
+    let bad = || "damaged Paradox table".to_string();
+    let (record, header) = (word(data, 0), word(data, 2));
+    let block = data[5] as usize * 1024;
+    let count = long(data, 6);
+    let fields = data.get(0x21).copied().unwrap_or(0) as usize;
+    let version = data.get(0x39).copied().unwrap_or(0);
+    let mut key = long(data, 0x25);
+    if key == 0xff00_ff00 {
+        key = long(data, 0x5c);
+    }
+    if key != 0 {
+        return Err("the table is password protected".into());
+    }
+    let info = if (5..=12).contains(&version) { 0x78 } else { 0x58 };
+    let table = data
+        .get(info..info + fields * 2)
+        .filter(|_| fields > 0)
+        .ok_or_else(bad)?;
+    let layout: Vec<(u8, usize)> = table
+        .chunks(2)
+        .map(|f| (f[0], if f[0] == 0x17 { 17 } else { f[1] as usize }))
+        .collect();
+    if layout.iter().map(|f| f.1).sum::<usize>() != record {
+        return Err(bad());
+    }
+    // Field names follow the name pointers and the table's own name.
+    let names_at = info + fields * 6 + 4 + if version >= 12 { 261 } else { 79 };
+    let mut names = data.get(names_at..header).ok_or_else(bad)?.split(|&b| b == 0);
+    let mut rows = vec![(0..fields)
+        .map(|_| String::from_utf8_lossy(names.next().unwrap_or_default()).into_owned())
+        .collect::<Vec<_>>()];
+    // Blocks form a chain; `seen` stops a damaged file from looping.
+    let mut next = word(data, 0x0e);
+    let mut seen = 0;
+    while next != 0 && seen <= data.len() / block && rows.len() <= count.min(ROWS) {
+        seen += 1;
+        let start = header + (next - 1) * block;
+        let Some(head) = data.get(start..start + 6) else { break };
+        next = u16::from_le_bytes([head[0], head[1]]) as usize;
+        let last = i16::from_le_bytes([head[4], head[5]]);
+        if last < 0 {
+            continue;
+        }
+        let records = (last as usize / record + 1).min((block - 6) / record);
+        for i in 0..records {
+            let Some(mut r) = data.get(start + 6 + i * record..start + 6 + (i + 1) * record) else {
+                break;
+            };
+            let mut row = Vec::with_capacity(fields);
+            for &(kind, len) in &layout {
+                let (field, rest) = r.split_at(len);
+                row.push(paradox_cell(kind, field));
+                r = rest;
+            }
+            rows.push(row);
+        }
+    }
+    Ok(Preview::Table(rows))
 }
