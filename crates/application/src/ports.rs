@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use rc_domain::Entry;
+use rc_domain::{Entry, Preview};
 
 pub trait FileSystem {
     /// Entries of a directory, without `..`.
@@ -49,6 +49,21 @@ pub struct ArchiveItem {
 }
 
 pub trait Archiver {
+    /// Whether a file name looks like an archive that can be browsed.
+    fn handles(&self, name: &str) -> bool;
+    /// Whether entries can be added to and deleted from it.
+    fn writable(&self, name: &str) -> bool;
+    /// Deletes entries (and, for directories, everything below them).
+    fn remove(&self, archive: &Path, paths: &[String], observer: &mut dyn Observer) -> io::Result<()>;
+    /// Adds or replaces `names` found under `base`, placing them in `inner`.
+    fn add(
+        &self,
+        archive: &Path,
+        inner: &str,
+        base: &Path,
+        names: &[String],
+        observer: &mut dyn Observer,
+    ) -> io::Result<usize>;
     fn list(&self, archive: &Path) -> io::Result<Vec<ArchiveItem>>;
     /// Extracts `names` (children of `inner`) into `dest`, asking before overwriting.
     fn extract(
@@ -83,4 +98,23 @@ pub trait Observer {
     /// Called before and during work on `path`; false cancels.
     fn progress(&mut self, path: &Path, done: u64, total: u64) -> bool;
     fn conflict(&mut self, path: &Path) -> Overwrite;
+    /// Asked when an archive is encrypted; `None` gives up.
+    fn password(&mut self, _archive: &Path) -> Option<String> {
+        None
+    }
+}
+
+/// Commander Link: a second machine whose files appear under `root`.
+pub trait Link {
+    fn root(&self) -> PathBuf;
+    /// The connected host, if any.
+    fn host(&self) -> Option<String>;
+    fn connect(&self, host: &str) -> io::Result<()>;
+    fn disconnect(&self);
+}
+
+/// The file viewers for formats that are not plain text.
+pub trait Previewer {
+    /// `None` when the format is not recognised.
+    fn preview(&self, name: &str, data: &[u8]) -> Option<Result<Preview, String>>;
 }

@@ -240,7 +240,8 @@ fn draw_tree(buf: &mut Buffer, area: Rect, tree: &Tree, active: bool, base: Styl
     }
 }
 
-fn draw_info(buf: &mut Buffer, inner: Rect, app: &App, source: usize) {
+fn draw_info(buf: &mut Buffer, inner: Rect, app: &mut App, side: usize) {
+    let source = 1 - side;
     let p = &app.panels[source];
     let (files, bytes) = p
         .entries()
@@ -254,7 +255,7 @@ fn draw_info(buf: &mut Buffer, inner: Rect, app: &App, source: usize) {
         format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         String::new(),
     ];
-    if let Some((free, total)) = app.fs.space(&p.path) {
+    if let Some((free, total)) = app.space[source] {
         lines.push(format!("{} bytes total on volume", thousands(total)));
         lines.push(format!("{} bytes free", thousands(free)));
         lines.push(String::new());
@@ -272,49 +273,126 @@ fn draw_info(buf: &mut Buffer, inner: Rect, app: &App, source: usize) {
             y += 1;
         }
     }
-    // NC showed the directory's `dirinfo` note under the figures.
-    if let Some((data, _)) = ["dirinfo", "README.md", "README"]
-        .iter()
-        .find_map(|n| app.fs.read(&p.path.join(n), 4096).ok())
-    {
+    if let Some((_, note)) = &mut app.quick[side] {
         y += 1;
-        for l in String::from_utf8_lossy(&data).lines() {
-            if y >= inner.bottom() {
-                break;
-            }
-            text(buf, inner.x, y, inner.width, &printable(l), PANEL);
-            y += 1;
+        let rest = Rect::new(
+            inner.x,
+            y.min(inner.bottom()),
+            inner.width,
+            inner.bottom().saturating_sub(y),
+        );
+        draw_cached(buf, rest, note, truecolor());
+    }
+}
+
+/// Draws the cached file (quick view) or directory note (info panel) into `area`.
+fn draw_cached(buf: &mut Buffer, area: Rect, viewer: &mut Viewer, truecolor: bool) {
+    if let Some((w, h, pixels)) = viewer.picture() {
+        return draw_picture(buf, area, w, h, pixels, truecolor);
+    }
+    for (i, row) in viewer
+        .rows(area.width as usize)
+        .iter()
+        .take(area.height as usize)
+        .enumerate()
+    {
+        text(buf, area.x, area.y + i as u16, area.width, row, PANEL);
+    }
+}
+
+/// Two picture rows per character cell, using the upper half block.
+fn draw_picture(buf: &mut Buffer, area: Rect, w: u32, h: u32, pixels: &[[u8; 3]], truecolor: bool) {
+    if w == 0 || h == 0 || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let scale = (area.width as f32 / w as f32).min(area.height as f32 * 2.0 / h as f32);
+    let cols = ((w as f32 * scale) as u16).clamp(1, area.width);
+    let rows = ((h as f32 * scale / 2.0).ceil() as u16).clamp(1, area.height);
+    let color = |x: u16, y: u16| {
+        let px = (x as u32 * w / cols as u32).min(w - 1);
+        let py = (y as u32 * h / (rows as u32 * 2)).min(h - 1);
+        let [r, g, b] = pixels[(py * w + px) as usize];
+        if truecolor {
+            Color::Rgb(r, g, b)
+        } else {
+            let level = |v: u8| (v as u16 * 5 / 255) as u8;
+            Color::Indexed(16 + 36 * level(r) + 6 * level(g) + level(b))
+        }
+    };
+    let left = area.x + (area.width - cols) / 2;
+    for y in 0..rows {
+        for x in 0..cols {
+            buf[(left + x, area.y + y)]
+                .set_symbol("▀")
+                .set_style(st(color(x, y * 2), color(x, y * 2 + 1)));
         }
     }
 }
 
-fn draw_quick_view(buf: &mut Buffer, inner: Rect, app: &App, source: usize) {
-    let p = &app.panels[source];
+fn truecolor() -> bool {
+    cfg!(windows) || std::env::var("COLORTERM").is_ok_and(|v| v.contains("truecolor") || v.contains("24bit"))
+}
+
+/// Reads what the quick view and info panels show, only when it changes.
+fn refresh_side_panels(app: &mut App) {
+    for side in 0..2 {
+        let source = &app.panels[1 - side];
+        let wanted = match app.panels[side].view {
+            ViewMode::QuickView => source
+                .current()
+                .filter(|e| !e.is_dir && source.archive.is_none())
+                .map(|e| vec![source.path.join(&e.name)]),
+            ViewMode::Info => Some(
+                ["dirinfo", "README.md", "README"]
+                    .iter()
+                    .map(|n| source.path.join(n))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let Some(candidates) = wanted else {
+            app.quick[side] = None;
+            continue;
+        };
+        if app.quick[side].as_ref().is_some_and(|(p, _)| candidates.contains(p)) {
+            continue;
+        }
+        app.quick[side] = candidates.into_iter().find_map(|path| {
+            // Pictures and spreadsheets need the whole file to decode.
+            let (data, truncated) = app.fs.read(&path, 4 << 20).ok()?;
+            let name = file_name(&path);
+            let preview = (!truncated).then(|| app.viewers.preview(&name, &data)).flatten();
+            let mut viewer = Viewer::new(name, data, truncated);
+            if let Some(Ok(p)) = preview {
+                viewer.set_preview(p);
+            }
+            Some((path, viewer))
+        });
+    }
+}
+
+fn draw_quick_view(buf: &mut Buffer, inner: Rect, app: &mut App, side: usize) {
+    let p = &app.panels[1 - side];
     let Some(e) = p.current() else { return };
     let message = if e.is_dir {
         Some("Directory")
     } else if p.archive.is_some() {
         Some("Press F3 to view")
+    } else if app.quick[side].is_none() {
+        Some("Cannot read")
     } else {
         None
     };
     text(buf, inner.x, inner.y, inner.width, &e.name, HEAD);
-    let body = inner.height.saturating_sub(1);
-    match message {
-        Some(m) => center(buf, inner, inner.y + 1, m, PANEL),
-        None => match app.fs.read(&p.path.join(&e.name), 16 * 1024) {
-            Ok((data, _)) => {
-                let mut v = Viewer::new(String::new(), data, false);
-                for (i, row) in v.rows(inner.width as usize).iter().take(body as usize).enumerate() {
-                    text(buf, inner.x, inner.y + 1 + i as u16, inner.width, row, PANEL);
-                }
-            }
-            Err(err) => text(buf, inner.x, inner.y + 1, inner.width, &err.to_string(), PANEL),
-        },
+    let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height.saturating_sub(1));
+    match (message, &mut app.quick[side]) {
+        (Some(m), _) => center(buf, inner, inner.y + 1, m, PANEL),
+        (None, Some((_, viewer))) => draw_cached(buf, body, viewer, truecolor()),
+        _ => {}
     }
 }
 
-fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, side: usize) {
+fn draw_panel(buf: &mut Buffer, area: Rect, app: &mut App, side: usize) {
     let p = &app.panels[side];
     let active = app.active == side;
     frame_box(buf, area, "", PANEL, BorderType::Double);
@@ -324,7 +402,7 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, side: usize) {
         ViewMode::Tree => "Tree".to_string(),
         _ => match &p.archive {
             Some(a) => format!("{}:/{}", a.file.display(), a.inner),
-            None => p.path.display().to_string(),
+            None => app.shown_path(&p.path),
         },
     };
     let mut title = tail(&title, area.width.saturating_sub(6) as usize);
@@ -348,8 +426,8 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, side: usize) {
     match p.view {
         ViewMode::Full => draw_full(buf, list, p, active),
         ViewMode::Brief => draw_brief(buf, list, p, active),
-        ViewMode::Info => return draw_info(buf, inner, app, 1 - side),
-        ViewMode::QuickView => return draw_quick_view(buf, inner, app, 1 - side),
+        ViewMode::Info => return draw_info(buf, inner, app, side),
+        ViewMode::QuickView => return draw_quick_view(buf, inner, app, side),
         ViewMode::Tree => {
             if let Some(t) = &app.trees[side] {
                 draw_tree(buf, inner, t, active, PANEL, CURSOR);
@@ -383,7 +461,7 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, side: usize) {
             text(buf, inner.x + w, y + 1, inner.width - w, &right, PANEL);
         }
     }
-    if let Some((free, _)) = app.fs.space(&p.path) {
+    if let Some((free, _)) = app.space[side] {
         let label = format!(" {} bytes free ", thousands(free));
         if label.len() + 2 < area.width as usize {
             center(buf, area, area.bottom() - 1, &label, PANEL);
@@ -438,7 +516,14 @@ fn draw_key_bar(buf: &mut Buffer, area: Rect, labels: [&str; 10]) {
 fn draw_panels(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let bar = u16::from(app.options.key_bar);
-    let panels_h = area.height.saturating_sub(1 + bar);
+    let full_h = area.height.saturating_sub(1 + bar);
+    // Half-height panels leave the lower part of the screen free, as in NC.
+    let panels_h = if app.options.half_height {
+        (full_h / 2).max(8).min(full_h)
+    } else {
+        full_h
+    };
+    refresh_side_panels(app);
     let half = area.width / 2;
     app.areas = [
         Rect::new(0, 0, half, panels_h),
@@ -456,11 +541,13 @@ fn draw_panels(f: &mut Frame, app: &mut App) {
         let time = Local::now().format("%H:%M").to_string();
         text(buf, area.width.saturating_sub(6), 0, 5, &time, CURSOR);
     }
-    let y = panels_h;
-    let prompt = format!(
-        "{}>",
-        tail(&app.panel().path.display().to_string(), area.width as usize / 2)
-    );
+    let y = full_h;
+    let shown = if app.options.path_prompt {
+        app.shown_path(&app.panel().path)
+    } else {
+        String::new()
+    };
+    let prompt = format!("{}>", tail(&shown, area.width as usize / 2));
     let pw = (prompt.chars().count() as u16).min(area.width);
     text(buf, 0, y, pw, &prompt, BARE);
     let room = area.width - pw;
@@ -711,6 +798,9 @@ fn draw_viewer(f: &mut Frame, v: &mut Viewer) {
     let body = Rect::new(0, 1, area.width, area.height.saturating_sub(2));
     let buf = f.buffer_mut();
     buf.set_style(area, PANEL);
+    if let Some((w, h, pixels)) = v.picture() {
+        draw_picture(buf, body, w, h, pixels, truecolor());
+    }
     let (width, top, left) = (body.width as usize, v.top, v.left);
     let rows = v.rows(width);
     let total = rows.len();
@@ -722,14 +812,22 @@ fn draw_viewer(f: &mut Frame, v: &mut Viewer) {
         .checked_div(total)
         .unwrap_or(100);
     let note = if v.truncated { " (first 16 MB)" } else { "" };
-    let head = format!(" View: {}{note}   line {}/{total}   {percent}%", v.title, top + 1);
+    let head = match v.picture() {
+        Some((w, h, _)) => format!(" View: {}   picture, shown at up to {w}x{h}", v.title),
+        None => format!(" View: {}{note}   line {}/{total}   {percent}%", v.title, top + 1),
+    };
     text(buf, 0, 0, area.width, &head, CURSOR);
     let wrap = if v.wrap { "Unwrap" } else { "Wrap" };
     let hex = if v.hex { "Text" } else { "Hex" };
+    let format = match (&v.preview, v.formatted) {
+        (None, _) => "",
+        (Some(_), true) => "Raw",
+        (Some(_), false) => "Format",
+    };
     draw_key_bar(
         buf,
         Rect::new(0, area.height - 1, area.width, 1),
-        ["", wrap, "Quit", hex, "", "", "Search", "", "", "Quit"],
+        ["", wrap, "Quit", hex, "", "", "Search", format, "Print", "Quit"],
     );
 }
 
@@ -799,6 +897,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Some(d) = &app.dialog {
         draw_dialog(f, d);
     }
+    app.theme.apply(f.buffer_mut());
 }
 
 /// The box shown while a long operation runs, or when it needs an answer.

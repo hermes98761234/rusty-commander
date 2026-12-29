@@ -3,12 +3,18 @@
 use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rc_application::{delete, dir_size, find_files, merge, split, transfer, FindQuery, OpError, Transfer};
-use rc_domain::{differing, expand_placeholders, parse_menu, ArchiveLocation, TextBuffer, ViewMode};
-use rc_infrastructure::{quote, Settings};
+use rc_application::{
+    archive_children, delete, dir_size, find_files, largest_files, merge, split, sync_plan, transfer, FindQuery,
+    OpError, Transfer,
+};
+use rc_domain::{
+    differing, expand_placeholders, parse_menu, table_lines, ArchiveLocation, Preview, TextBuffer, ViewMode,
+};
+use rc_infrastructure::{print, quote, Settings, TempDir};
 
 use crate::app::{file_name, Action, App, Dialog, Host, Pick, Screen};
-use crate::command::{Command, HELP, LEFT, RIGHT};
+use crate::command::{Command, HELP, LEFT, MENU_TITLES, RIGHT};
+use crate::theme::Theme;
 use crate::views::{Editor, Tree, Viewer};
 
 const VIEW_LIMIT: usize = 16 << 20;
@@ -44,6 +50,9 @@ impl App {
             C::ToggleConfirmDelete => o.confirm_delete,
             C::ToggleConfirmOverwrite => o.confirm_overwrite,
             C::ToggleConfirmExit => o.confirm_exit,
+            C::ToggleAutoMenus => o.auto_menus,
+            C::TogglePathPrompt => o.path_prompt,
+            C::ToggleHalfHeight => o.half_height,
             _ => false,
         }
     }
@@ -53,7 +62,7 @@ impl App {
         let a = self.active;
         match command {
             C::Help => self.message("Help", HELP),
-            C::Menu => self.menu = Some((if a == LEFT { 0 } else { 4 }, 0)),
+            C::Menu => self.menu = Some((if a == LEFT { 0 } else { MENU_TITLES.len() - 1 }, 0)),
             C::Quit => {
                 if self.options.confirm_exit {
                     self.dialog = Some(Dialog::Confirm {
@@ -67,8 +76,8 @@ impl App {
             }
             C::View => self.view(host),
             C::Edit => {
-                if self.read_only_archive() {
-                    return;
+                if let Some(loc) = self.panel().archive.clone() {
+                    return self.edit_in_archive(loc, host);
                 }
                 if let Some(e) = self.panel().current().filter(|e| !e.is_dir) {
                     let path = self.panel().path.join(&e.name);
@@ -76,19 +85,35 @@ impl App {
                 }
             }
             C::NewFile => {
-                if !self.read_only_archive() {
+                if !self.not_in_archive() {
                     self.input("Edit new file", "File name:", "", Action::NewFile);
                 }
             }
             C::Copy => self.ask_transfer(false),
             C::Move => self.ask_transfer(true),
             C::MkDir => {
-                if !self.read_only_archive() {
+                if self.panel().archive.is_none() || !self.read_only_archive() {
                     self.input("Make directory", "Create the directory:", "", Action::MkDir);
                 }
             }
             C::Delete => {
-                if self.read_only_archive() {
+                if let Some(from) = self.panel().archive.clone() {
+                    if self.read_only_archive() {
+                        return;
+                    }
+                    let paths: Vec<String> = self
+                        .panel()
+                        .targets()
+                        .iter()
+                        .map(|e| join_inner(&from.inner, &e.name))
+                        .collect();
+                    if !paths.is_empty() {
+                        self.dialog = Some(Dialog::Confirm {
+                            title: "Delete".into(),
+                            text: format!("Delete {} item(s) from the archive?", paths.len()),
+                            then: Action::ArchiveDelete { from, paths },
+                        });
+                    }
                     return;
                 }
                 let targets = self.target_paths();
@@ -125,7 +150,7 @@ impl App {
             }
             C::Tree => self.dialog = Some(Dialog::Tree(Tree::new(self.fs.as_ref(), &self.panel().path))),
             C::Pack => {
-                if self.read_only_archive() {
+                if self.not_in_archive() {
                     return;
                 }
                 let names: Vec<String> = self.panel().targets().into_iter().map(|e| e.name).collect();
@@ -135,7 +160,7 @@ impl App {
                 let target = self.other().path.join(format!("{stem}.zip"));
                 self.input(
                     "Pack",
-                    "Pack to ZIP archive:",
+                    "Pack to (.zip .tar.gz .tar.xz .7z ...):",
                     &target.to_string_lossy(),
                     Action::Pack(names),
                 );
@@ -147,14 +172,11 @@ impl App {
                     let zip = self
                         .panel()
                         .current()
-                        .filter(|e| e.extension().eq_ignore_ascii_case("zip"));
+                        .filter(|e| !e.is_dir && self.archiver.handles(&e.name));
                     let zip = zip.map(|e| self.panel().path.join(&e.name));
                     zip.and_then(|file| {
                         let items = self.archiver.list(&file).map_err(|e| self.error(e)).ok()?;
-                        let names = rc_application::archive_children(&items, "")
-                            .into_iter()
-                            .map(|e| e.name)
-                            .collect();
+                        let names = archive_children(&items, "").into_iter().map(|e| e.name).collect();
                         Some((
                             ArchiveLocation {
                                 file,
@@ -170,7 +192,7 @@ impl App {
                 }
             }
             C::Split => {
-                if self.read_only_archive() {
+                if self.not_in_archive() {
                     return;
                 }
                 if let Some(e) = self.panel().current().filter(|e| !e.is_dir) {
@@ -184,7 +206,7 @@ impl App {
                 }
             }
             C::Merge => {
-                if self.read_only_archive() {
+                if self.not_in_archive() {
                     return;
                 }
                 if let Some(e) = self.panel().current().filter(|e| !e.is_dir) {
@@ -196,7 +218,7 @@ impl App {
                 }
             }
             C::Attributes => {
-                if self.read_only_archive() {
+                if self.not_in_archive() {
                     return;
                 }
                 let targets = self.target_paths();
@@ -292,6 +314,75 @@ impl App {
             C::ToggleConfirmOverwrite => self.options.confirm_overwrite = !self.options.confirm_overwrite,
             C::ToggleConfirmExit => self.options.confirm_exit = !self.options.confirm_exit,
             C::SaveSetup => self.save_setup(),
+            C::Sync => self.ask_sync(host),
+            C::FormatDisk => self.prepare_disk_command("format"),
+            C::CopyDisk => self.prepare_disk_command("copy"),
+            C::LabelDisk => self.prepare_disk_command("label"),
+            C::Terminal => self.prepare_disk_command("terminal"),
+            C::Link => match self.link.host() {
+                Some(name) => {
+                    self.dialog = Some(Dialog::Confirm {
+                        title: "Commander Link".into(),
+                        text: format!("Disconnect from {name}?"),
+                        then: Action::LinkDisconnect,
+                    })
+                }
+                None => self.input(
+                    "Commander Link",
+                    "Link over SSH to (user@host):",
+                    "",
+                    Action::LinkConnect,
+                ),
+            },
+            C::Cleanup => {
+                let dir = self.panel().path.clone();
+                host.begin("Looking for large files (Esc stops)");
+                let found = largest_files(self.fs.as_ref(), &dir, 100, host);
+                if found.is_empty() {
+                    return self.message("Disk cleanup", "No files here.");
+                }
+                let items = found
+                    .iter()
+                    .map(|(size, p)| format!("{size:>14}  {}", p.strip_prefix(&dir).unwrap_or(p).display()))
+                    .collect();
+                let paths = found.into_iter().map(|f| f.1).collect();
+                self.list(
+                    "Largest files: Enter goes there, F8 deletes",
+                    items,
+                    0,
+                    Pick::Found(paths),
+                );
+            }
+            C::SystemInfo => self.system_info(),
+            C::Print => self.ask_print(host),
+            C::ExternalView => self.external(true, host),
+            C::ExternalEdit => self.external(false, host),
+            C::Colours => {
+                let items = Theme::ALL.iter().map(|t| t.label().to_string()).collect();
+                let current = Theme::ALL.iter().position(|t| *t == self.theme).unwrap_or(0);
+                self.list("Colours", items, current, Pick::Colour);
+            }
+            C::ToggleAutoMenus => self.options.auto_menus = !self.options.auto_menus,
+            C::TogglePathPrompt => self.options.path_prompt = !self.options.path_prompt,
+            C::ToggleHalfHeight => self.options.half_height = !self.options.half_height,
+            C::SetViewerProgram => {
+                let now = self.viewer_program.clone();
+                self.input(
+                    "External viewer",
+                    "Command for Alt+F3 (empty = system):",
+                    &now,
+                    Action::ViewerProgram,
+                );
+            }
+            C::SetEditorProgram => {
+                let now = self.editor_program.clone();
+                self.input(
+                    "External editor",
+                    "Command for Alt+F4 (empty = system):",
+                    &now,
+                    Action::EditorProgram,
+                );
+            }
         }
     }
 
@@ -310,16 +401,36 @@ impl App {
         s.set("confirm_delete", o.confirm_delete);
         s.set("confirm_overwrite", o.confirm_overwrite);
         s.set("confirm_exit", o.confirm_exit);
+        s.set("auto_menus", o.auto_menus);
+        s.set("path_prompt", o.path_prompt);
+        s.set("half_height", o.half_height);
+        s.set("colours", self.theme.label());
+        s.set("viewer", &self.viewer_program);
+        s.set("editor", &self.editor_program);
         match s.save(&self.config) {
             Ok(()) => self.message("Save setup", "Setup saved."),
             Err(e) => self.error(e),
         }
     }
 
+    /// Reports and returns true when the panel is inside an archive that cannot be changed
+    /// this way. Writable formats allow delete, add, make directory and edit.
     fn read_only_archive(&mut self) -> bool {
+        let Some(a) = self.panel().archive.clone() else {
+            return false;
+        };
+        let locked = !self.archiver.writable(&file_name(&a.file));
+        if locked {
+            self.error("This archive format cannot be changed. Copy the files out with F5.");
+        }
+        locked
+    }
+
+    /// For operations that have no meaning inside any archive.
+    fn not_in_archive(&mut self) -> bool {
         let inside = self.panel().archive.is_some();
         if inside {
-            self.error("Archives are read-only. Copy the files out with F5.");
+            self.error("Not available inside an archive. Copy the files out with F5.");
         }
         inside
     }
@@ -332,7 +443,7 @@ impl App {
     fn ask_transfer(&mut self, move_files: bool) {
         if let Some(from) = self.panel().archive.clone() {
             if move_files {
-                self.read_only_archive();
+                self.not_in_archive();
                 return;
             }
             let names = self.panel().targets().into_iter().map(|e| e.name).collect::<Vec<_>>();
@@ -344,6 +455,23 @@ impl App {
         }
         let sources = self.target_paths();
         if sources.is_empty() {
+            return;
+        }
+        if let Some(to) = self.other().archive.clone() {
+            let base = self.panel().path.clone();
+            if move_files || !self.archiver.writable(&file_name(&to.file)) || self.remote_dir(&base).is_some() {
+                return self.error("Only copying local files into ZIP and TAR archives is possible.");
+            }
+            let names = self.panel().targets().into_iter().map(|e| e.name).collect();
+            self.dialog = Some(Dialog::Confirm {
+                title: "Copy".into(),
+                text: format!(
+                    "Add {} to {}?\nFiles of the same name are replaced.",
+                    describe(&sources),
+                    file_name(&to.file)
+                ),
+                then: Action::ArchiveAdd { base, names, to },
+            });
             return;
         }
         // Same directory in both panels: offer the name itself, for rename / duplicate.
@@ -383,29 +511,197 @@ impl App {
             }
             return;
         }
-        let (path, temp) = match self.panel().archive.clone() {
-            None => (self.panel().path.join(&e.name), None),
-            Some(loc) => {
-                let temp = match private_temp_dir() {
-                    Ok(t) => t,
-                    Err(e) => return self.error(e),
-                };
-                host.begin("Extracting");
-                let names = [e.name.clone()];
-                if let Err(err) = self.archiver.extract(&loc.file, &loc.inner, &names, &temp, host) {
-                    let _ = std::fs::remove_dir_all(&temp);
-                    return self.error(err);
-                }
-                (temp.join(&e.name), Some(temp))
-            }
+        let Some((path, _temp)) = self.local_copy(&e.name, host) else {
+            return;
         };
         match self.fs.read(&path, VIEW_LIMIT) {
-            Ok((data, truncated)) => self.screen = Screen::Viewer(Box::new(Viewer::new(e.name, data, truncated))),
+            Ok((data, truncated)) => {
+                let preview = (!truncated).then(|| self.viewers.preview(&e.name, &data)).flatten();
+                let mut viewer = Viewer::new(e.name, data, truncated);
+                match preview {
+                    Some(Ok(p)) => viewer.set_preview(p),
+                    Some(Err(why)) => viewer.title = format!("{} (shown raw: {why})", viewer.title),
+                    None => {}
+                }
+                self.screen = Screen::Viewer(Box::new(viewer));
+            }
             Err(err) => self.error(format!("{}: {err}", e.name)),
         }
-        if let Some(t) = temp {
-            let _ = std::fs::remove_dir_all(t);
+    }
+
+    /// The path of a panel entry, extracted to a private directory when it is in an archive.
+    fn local_copy(&mut self, name: &str, host: &mut dyn Host) -> Option<(PathBuf, Option<TempDir>)> {
+        let Some(loc) = self.panel().archive.clone() else {
+            return Some((self.panel().path.join(name), None));
+        };
+        let temp = TempDir::new().map_err(|e| self.error(e)).ok()?;
+        host.begin("Extracting");
+        let names = [name.to_string()];
+        self.archiver
+            .extract(&loc.file, &loc.inner, &names, temp.path(), host)
+            .map_err(|e| self.error(e))
+            .ok()?;
+        Some((temp.path().join(name), Some(temp)))
+    }
+
+    fn edit_in_archive(&mut self, loc: ArchiveLocation, host: &mut dyn Host) {
+        if self.read_only_archive() {
+            return;
         }
+        let Some(e) = self.panel().current().filter(|e| !e.is_dir).cloned() else {
+            return;
+        };
+        let Some((path, Some(temp))) = self.local_copy(&e.name, host) else {
+            return;
+        };
+        self.edit(path);
+        if let Screen::Editor(editor) = &mut self.screen {
+            editor.back = Some((loc, temp));
+        }
+    }
+
+    fn ask_sync(&mut self, host: &mut dyn Host) {
+        let (a, b) = (self.panels[LEFT].path.clone(), self.panels[RIGHT].path.clone());
+        if self.panels.iter().any(|p| p.archive.is_some()) || self.fs.same(&a, &b) {
+            return self.error("Show two different directories in the panels first.");
+        }
+        if a.starts_with(&b) || b.starts_with(&a) {
+            return self.error("One directory is inside the other.");
+        }
+        host.begin("Comparing (Esc stops)");
+        let Some(plan) = sync_plan(self.fs.as_ref(), &a, &b, host) else {
+            return;
+        };
+        if plan.is_empty() {
+            return self.message("Synchronise", "Both directories are up to date.");
+        }
+        let to_right = plan.iter().filter(|(_, to)| to.starts_with(&b)).count();
+        self.dialog = Some(Dialog::Confirm {
+            title: "Synchronise".into(),
+            text: format!(
+                "Copy {to_right} file(s) to the right and {} to the left?\nOlder versions are overwritten; nothing is deleted.",
+                plan.len() - to_right
+            ),
+            then: Action::Sync(plan),
+        });
+    }
+
+    /// Disk tools are the system's own. They are put on the command line, never run unasked.
+    fn prepare_disk_command(&mut self, what: &str) {
+        let command = if cfg!(windows) {
+            match what {
+                "format" => "format ?: /FS:FAT32 /Q",
+                "copy" => r"robocopy ?:\ ?:\ /E",
+                "label" => "label ?: NAME",
+                _ => "plink -serial COM1",
+            }
+        } else if cfg!(target_os = "macos") {
+            match what {
+                "format" => "diskutil eraseDisk FAT32 NAME /dev/diskN",
+                "copy" => "sudo dd if=/dev/rdiskN of=/dev/rdiskM bs=4m",
+                "label" => "diskutil rename /dev/diskNsM NAME",
+                _ => "screen /dev/cu.usbserial 115200",
+            }
+        } else {
+            match what {
+                "format" => "sudo mkfs.vfat -n NAME /dev/sdXN",
+                "copy" => "sudo dd if=/dev/sdX of=/dev/sdY bs=4M status=progress",
+                "label" => "sudo fatlabel /dev/sdXN NAME",
+                _ => "screen /dev/ttyUSB0 115200",
+            }
+        };
+        self.cmd.set(command);
+        self.message(
+            "Check before running",
+            "The command is on the command line. Nothing has run yet.\nPut the right device name in it, then press Enter.",
+        );
+    }
+
+    fn system_info(&mut self) {
+        let mut text = format!(
+            "Rusty Commander {}\nSystem: {} {}\nProcessors: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::thread::available_parallelism().map_or(1, usize::from),
+        );
+        if let Some(host) = self.link.host() {
+            text += &format!("Linked to: {host}\n");
+        }
+        text += "\nVolume: MB free of MB total\n";
+        for v in self.fs.volumes().into_iter().take(12) {
+            if let Some((free, total)) = self.fs.space(&v).filter(|s| s.1 > 0) {
+                text += &format!("{}: {} of {}\n", v.display(), free >> 20, total >> 20);
+            }
+        }
+        self.message("System information", text.trim_end());
+    }
+
+    fn ask_print(&mut self, host: &mut dyn Host) {
+        let Some(e) = self.panel().current().filter(|e| !e.is_dir).cloned() else {
+            return;
+        };
+        let Some((path, _temp)) = self.local_copy(&e.name, host) else {
+            return;
+        };
+        match self.fs.read(&path, VIEW_LIMIT) {
+            Ok((_, true)) => self.error("File is too large to print (16 MB)."),
+            Ok((data, false)) => {
+                let data = match self.viewers.preview(&e.name, &data) {
+                    Some(Ok(Preview::Table(rows))) => table_lines(&rows).join("\n").into_bytes(),
+                    Some(Ok(Preview::Text(t))) => t.into_bytes(),
+                    Some(Ok(Preview::Image { .. })) => return self.error("Pictures cannot be printed."),
+                    _ => data,
+                };
+                self.confirm_print(&e.name, data);
+            }
+            Err(err) => self.error(format!("{}: {err}", e.name)),
+        }
+    }
+
+    fn confirm_print(&mut self, name: &str, data: Vec<u8>) {
+        self.dialog = Some(Dialog::Confirm {
+            title: "Print".into(),
+            text: format!("Send \"{name}\" to the default printer?"),
+            then: Action::Print(data),
+        });
+    }
+
+    /// Alt+F3 / Alt+F4.
+    fn external(&mut self, view: bool, host: &mut dyn Host) {
+        let Some(e) = self.panel().current().filter(|e| !e.is_dir).cloned() else {
+            return;
+        };
+        if self.not_in_archive() {
+            return;
+        }
+        if self.remote_dir(&self.panel().path).is_some() && self.link.host().is_none() {
+            return;
+        }
+        let (own, variable, fallback) = if view {
+            (
+                &self.viewer_program,
+                "PAGER",
+                if cfg!(windows) { "more" } else { "less" },
+            )
+        } else {
+            (
+                &self.editor_program,
+                "EDITOR",
+                if cfg!(windows) { "notepad" } else { "vi" },
+            )
+        };
+        let program = Some(own.clone())
+            .filter(|p| !p.is_empty())
+            .or_else(|| std::env::var(variable).ok().filter(|p| !p.is_empty()))
+            .unwrap_or_else(|| fallback.to_string());
+        // `more` reads a redirected file; everything else takes it as an argument.
+        let line = if program == "more" {
+            format!("more < {}", quote(&e.name))
+        } else {
+            format!("{program} {}", quote(&e.name))
+        };
+        self.run_command(&line, host);
     }
 
     pub fn edit(&mut self, path: PathBuf) {
@@ -429,6 +725,7 @@ impl App {
             top: 0,
             left: 0,
             needle: String::new(),
+            back: None,
             height: 1,
         }));
     }
@@ -443,7 +740,7 @@ impl App {
         self.edit(path);
     }
 
-    fn user_menu(&mut self) {
+    pub fn user_menu(&mut self) {
         // A menu in the panel's directory wins over the global one, as `nc.mnu` did.
         let local = self.panel().path.join("rcmd.mnu");
         let global = std::fs::read_to_string(self.config.join("rcmd.mnu"));
@@ -468,6 +765,7 @@ impl App {
         match pick {
             Pick::Drive(side) => self.chdir(side, PathBuf::from(item), None),
             Pick::History => self.cmd.set(&item),
+            Pick::Colour => self.theme = Theme::ALL.get(index).copied().unwrap_or_default(),
             Pick::Found(paths) => {
                 if let Some(p) = paths.get(index) {
                     let dir = p.parent().unwrap_or(Path::new("/")).to_path_buf();
@@ -503,6 +801,82 @@ impl App {
         let dir = self.panel().path.clone();
         match action {
             Action::Quit => self.quit = true,
+            Action::ArchiveAdd { base, names, to } => {
+                host.begin("Adding to archive");
+                let result = self.archiver.add(&to.file, &to.inner, &base, &names, host);
+                if result.is_ok() {
+                    self.panels[self.active].clear_selection();
+                }
+                self.finish(result.map(|_| String::new()).map_err(|e| OpError::Io(to.file, e)));
+            }
+            Action::ArchiveDelete { from, paths } => {
+                host.begin("Rewriting archive");
+                let result = self.archiver.remove(&from.file, &paths, host);
+                self.panels[self.active].clear_selection();
+                self.finish(result.map(|()| String::new()).map_err(|e| OpError::Io(from.file, e)));
+            }
+            Action::Sync(plan) => {
+                host.begin("Synchronising");
+                let mut result = Ok(String::new());
+                for (from, to) in plan {
+                    if let Some(parent) = to.parent() {
+                        if let Err(e) = self.fs.create_dir(parent) {
+                            result = Err(OpError::Io(parent.into(), e));
+                            break;
+                        }
+                    }
+                    let sources = [from];
+                    let request = Transfer {
+                        sources: &sources,
+                        dest: &to,
+                        move_files: false,
+                        confirm_overwrite: false,
+                    };
+                    if let Err(e) = transfer(self.fs.as_ref(), request, host) {
+                        result = Err(e);
+                        break;
+                    }
+                }
+                self.finish(result);
+            }
+            Action::LinkConnect => {
+                let name = value.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                let mut outcome = Ok(());
+                let link = &self.link;
+                host.suspend(&mut || {
+                    println!("Linking to {name} ...");
+                    outcome = link.connect(&name);
+                });
+                match outcome {
+                    Ok(()) => {
+                        let other = 1 - self.active;
+                        self.visible[other] = true;
+                        self.panels[other].view = ViewMode::Full;
+                        self.chdir(other, self.link.root(), None);
+                    }
+                    Err(e) => self.error(e),
+                }
+            }
+            Action::LinkDisconnect => {
+                let root = self.link.root();
+                let home = std::env::current_dir().unwrap_or_default();
+                for i in [LEFT, RIGHT] {
+                    if self.panels[i].path.starts_with(&root) {
+                        self.chdir(i, home.clone(), None);
+                    }
+                }
+                self.link.disconnect();
+                self.reload();
+            }
+            Action::Print(data) => match print(&data) {
+                Ok(()) => self.message("Print", "Sent to the printer."),
+                Err(e) => self.error(e),
+            },
+            Action::ViewerProgram => self.viewer_program = value.trim().to_string(),
+            Action::EditorProgram => self.editor_program = value.trim().to_string(),
             Action::Transfer { sources, move_files } => {
                 if value.is_empty() {
                     return;
@@ -541,6 +915,17 @@ impl App {
             Action::MkDir => {
                 if value.is_empty() {
                     return;
+                }
+                if let Some(to) = self.panel().archive.clone() {
+                    if value.contains(['/', '\\']) || value == ".." {
+                        return self.error("Enter a plain name.");
+                    }
+                    let made = TempDir::new().and_then(|t| {
+                        std::fs::create_dir(t.path().join(&value))?;
+                        self.archiver
+                            .add(&to.file, &to.inner, t.path(), std::slice::from_ref(&value), host)
+                    });
+                    return self.finish(made.map(|_| String::new()).map_err(|e| OpError::Io(to.file, e)));
                 }
                 let result = self.fs.create_dir(&dir.join(&value));
                 self.reload();
@@ -641,6 +1026,16 @@ impl App {
         };
         match self.fs.write(&e.path, e.buffer.contents().as_bytes()) {
             Ok(()) => {
+                if let Some((loc, temp)) = &e.back {
+                    let names = [file_name(&e.path)];
+                    let added = self
+                        .archiver
+                        .add(&loc.file, &loc.inner, temp.path(), &names, &mut Silent);
+                    if let Err(err) = added {
+                        self.error(format!("Not saved into the archive: {err}"));
+                        return false;
+                    }
+                }
                 e.buffer.modified = false;
                 true
             }
@@ -803,7 +1198,17 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::F(3) | KeyCode::F(10) | KeyCode::Char('q') => self.screen = Screen::Panels,
             KeyCode::F(2) => (v.wrap, v.top, v.left) = (!v.wrap, 0, 0),
-            KeyCode::F(4) => (v.hex, v.top, v.left) = (!v.hex, 0, 0),
+            KeyCode::F(4) => (v.hex, v.formatted, v.top, v.left) = (!v.hex || v.formatted, false, 0, 0),
+            KeyCode::F(8) if v.preview.is_some() => {
+                (v.formatted, v.hex, v.top, v.left) = (!v.formatted, false, 0, 0)
+            }
+            KeyCode::F(9) => {
+                if v.picture().is_some() {
+                    return self.error("Pictures cannot be printed.");
+                }
+                let (title, data) = (v.title.clone(), v.rows(200).join("\n").into_bytes());
+                self.confirm_print(&title, data);
+            }
             KeyCode::F(7) if !shift => {
                 let needle = v.needle.clone();
                 self.input("Search", "Search for:", &needle, Action::ViewerSearch);
@@ -898,14 +1303,22 @@ fn describe(paths: &[PathBuf]) -> String {
     }
 }
 
-fn private_temp_dir() -> std::io::Result<PathBuf> {
-    let nanos = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!("rcmd-{}-{nanos}", std::process::id()));
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    // Fails if the path exists, so nobody else can have planted it.
-    builder.create(&dir)?;
-    Ok(dir)
+fn join_inner(inner: &str, name: &str) -> String {
+    if inner.is_empty() {
+        name.to_string()
+    } else {
+        format!("{inner}/{name}")
+    }
+}
+
+/// Saving a file back into its archive has nothing to ask or show.
+struct Silent;
+
+impl rc_application::Observer for Silent {
+    fn progress(&mut self, _: &Path, _: u64, _: u64) -> bool {
+        true
+    }
+    fn conflict(&mut self, _: &Path) -> rc_application::Overwrite {
+        rc_application::Overwrite::Yes
+    }
 }

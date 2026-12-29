@@ -8,7 +8,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use rc_application::{Observer, Overwrite};
-use rc_infrastructure::{LocalFs, ZipArchiver};
+use rc_infrastructure::{Archives, RoutedFs, Viewers};
 
 use crate::app::{App, Dialog, Host, Screen};
 use crate::command::{menu, Command};
@@ -35,6 +35,9 @@ impl Host for FakeHost {
         Ok(())
     }
     fn user_screen(&mut self) {}
+    fn suspend(&mut self, work: &mut dyn FnMut()) {
+        work();
+    }
 }
 
 struct Rig {
@@ -55,8 +58,10 @@ impl Rig {
         fs::write(left.join("a.txt"), "alpha\nbeta\n").unwrap();
         fs::write(left.join("b.bin"), [0u8, 1, 2]).unwrap();
         let app = App::new(
-            Box::new(LocalFs),
-            Box::new(ZipArchiver),
+            Box::new(RoutedFs::default()),
+            Box::new(Archives),
+            Box::new(RoutedFs::default()),
+            Box::new(Viewers),
             dir.path().join("config"),
             [left.clone(), right.clone()],
         );
@@ -190,8 +195,9 @@ fn pack_browse_and_extract_zip() {
     assert!(r.app.panels[1].archive.is_some());
     assert!(r.app.panels[1].focus("a.txt"));
     r.key(KeyCode::F(8));
-    assert!(matches!(r.app.dialog, Some(Dialog::Message { error: true, .. })));
+    assert!(matches!(r.app.dialog, Some(Dialog::Confirm { .. })));
     r.key(KeyCode::Esc);
+    assert!(r.app.panels[1].focus("a.txt"), "Esc cancels the delete");
     r.key(KeyCode::F(3));
     assert!(r.draw().contains("alpha"));
     r.key(KeyCode::Esc);
@@ -203,7 +209,7 @@ fn pack_browse_and_extract_zip() {
 
 #[test]
 fn every_menu_command_is_safe_to_run_and_draw() {
-    for m in 0..5 {
+    for m in 0..crate::command::MENU_TITLES.len() {
         for (_, _, command) in menu(m).into_iter().flatten() {
             for name in ["..", "docs", "a.txt"] {
                 let mut r = Rig::new();
@@ -269,4 +275,70 @@ fn mouse_selects_and_opens() {
     click(&mut r, MouseButton::Left, 3);
     click(&mut r, MouseButton::Left, 3);
     assert_eq!(r.app.panels[0].path, r.left.join("docs"));
+}
+
+#[test]
+fn change_an_archive_in_place() {
+    let mut r = Rig::new();
+    r.select("a.txt");
+    r.key_with(KeyCode::F(5), KeyModifiers::ALT);
+    r.key(KeyCode::Enter);
+    r.key(KeyCode::Tab);
+    r.select("a.zip");
+    r.key(KeyCode::Enter);
+    // Add a file from the other panel.
+    r.key(KeyCode::Tab);
+    r.select("b.bin");
+    r.key(KeyCode::F(5));
+    r.key(KeyCode::Enter);
+    r.key(KeyCode::Tab);
+    assert!(r.app.panels[1].focus("b.bin"), "added");
+    r.key(KeyCode::F(8));
+    r.key(KeyCode::Enter);
+    assert!(!r.app.panels[1].focus("b.bin"), "deleted");
+    r.key(KeyCode::F(7));
+    r.type_text("folder");
+    r.key(KeyCode::Enter);
+    assert!(r.app.panels[1].focus("folder"));
+    r.select("a.txt");
+    r.key(KeyCode::F(4));
+    r.type_text("Z");
+    r.key(KeyCode::F(2));
+    r.key(KeyCode::Esc);
+    r.select("a.txt");
+    r.key(KeyCode::F(3));
+    assert!(r.draw().contains("Zalpha"), "edited inside the archive");
+}
+
+#[test]
+fn table_viewer_colours_and_sync() {
+    let mut r = Rig::new();
+    fs::write(r.left.join("t.csv"), "name,qty\napple,3\n").unwrap();
+    r.app.reload();
+    r.select("t.csv");
+    r.key(KeyCode::F(3));
+    assert!(r.draw().contains("apple │ 3"));
+    r.key(KeyCode::F(8));
+    assert!(r.draw().contains("apple,3"));
+    r.key(KeyCode::Esc);
+
+    r.app.execute(Command::Colours, &mut r.host);
+    r.key(KeyCode::Down);
+    r.key(KeyCode::Enter);
+    r.draw();
+    let blue = r
+        .screen
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .any(|c| c.bg == ratatui::style::Color::Blue);
+    assert!(!blue);
+
+    r.app.execute(Command::Sync, &mut r.host);
+    r.key(KeyCode::Enter);
+    assert!(r.right.join("t.csv").exists() && r.right.join("a.txt").exists());
+
+    r.app.execute(Command::FormatDisk, &mut r.host);
+    assert!(r.host.ran.is_empty(), "disk commands are never run unasked");
 }

@@ -2,12 +2,19 @@
 
 mod archive;
 mod config;
+mod link;
 mod local_fs;
+mod preview;
+mod print;
 mod shell;
 
-pub use archive::ZipArchiver;
+pub use archive::tempdir::TempDir;
+pub use archive::Archives;
 pub use config::{config_dir, Settings};
+pub use link::{serve, RoutedFs};
 pub use local_fs::LocalFs;
+pub use preview::Viewers;
+pub use print::print;
 pub use shell::{quote, run_shell};
 
 #[cfg(test)]

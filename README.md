@@ -24,26 +24,51 @@ The downloaded binaries are not code-signed, so macOS and Windows may warn on fi
 
 | | |
 |---|---|
-| ![Pull-down menu](docs/screenshots/menu.png) **F9** pull-down menus | ![Copy dialog](docs/screenshots/copy.png) **F5** copy |
-| ![Overwrite question](docs/screenshots/conflict.png) Overwrite prompt | ![Delete confirmation](docs/screenshots/delete.png) **F8** delete |
+| ![Pull-down menu](docs/screenshots/menu.png) **F9** pull-down menus | ![Disk menu](docs/screenshots/diskmenu.png) Disk menu |
+| ![Commander Link](docs/screenshots/link.png) Commander Link: the right panel is another machine | ![Picture viewer](docs/screenshots/picture.png) Picture viewer |
+| ![Spreadsheet viewer](docs/screenshots/spreadsheet.png) Spreadsheet viewer | ![Database viewer](docs/screenshots/database.png) dBase viewer |
+| ![Copy dialog](docs/screenshots/copy.png) **F5** copy | ![Overwrite question](docs/screenshots/conflict.png) Overwrite prompt |
+| ![Delete confirmation](docs/screenshots/delete.png) **F8** delete | ![Editor with a marked block](docs/screenshots/editor.png) **F4** editor, marked block |
 | ![Viewer](docs/screenshots/viewer.png) **F3** viewer | ![Hex viewer](docs/screenshots/hex.png) Hex mode |
-| ![Editor with a marked block](docs/screenshots/editor.png) **F4** editor, marked block | ![Quick view](docs/screenshots/quickview.png) **Ctrl+Q** quick view |
-| ![Info panel](docs/screenshots/info.png) **Ctrl+L** info panel | ![Directory tree](docs/screenshots/tree.png) **Alt+F10** directory tree |
+| ![Quick view](docs/screenshots/quickview.png) **Ctrl+Q** quick view | ![Info panel](docs/screenshots/info.png) **Ctrl+L** info panel |
+| ![Directory tree](docs/screenshots/tree.png) **Alt+F10** directory tree | ![System information](docs/screenshots/sysinfo.png) System information |
+| ![Colour schemes](docs/screenshots/colours.png) Colour schemes | ![Green screen](docs/screenshots/green.png) Green screen |
 | ![Help](docs/screenshots/help.png) **F1** help | ![Command output](docs/screenshots/command.png) Command line and user screen |
 
 ## Features
 
 | Area | What works |
 |---|---|
-| Panels | Brief, Full, Info, Tree and Quick view; sort by name, extension, time, size or unsorted; file filter; hidden files; swap, hide, compare directories; change drive / volume |
+| Panels | Brief, Full, Info, Tree and Quick view; sort by name, extension, time, size or unsorted; file filter; hidden files; swap, hide, half height, compare directories; change drive / volume |
 | Selection | Ins / Ctrl+T, select and unselect by mask (`+` `-`), invert (`*`), quick search with Alt+letters |
-| Files | View, edit, copy, rename/move, make directory, delete, attributes and timestamps, directory sizes, split and merge |
-| ZIP archives | Browse like a directory, view and extract files, pack, unpack |
-| Viewer | Text and hex, wrap, search |
-| Editor | Mark, copy, move, delete blocks; search and replace; undo; keeps CRLF line endings |
+| Files | View, edit, copy, rename/move, make directory, delete, attributes and timestamps, directory sizes, split and merge, print |
+| Archives | Browse like a directory, see the table below |
+| Viewers | Text, hex, CSV/TSV, dBase, XLS/XLSX/ODS, DOCX/ODT, PNG, JPEG, GIF, BMP, TIFF, WebP, PCX; external viewer |
+| Editor | Mark, copy, move, delete blocks; search and replace; undo; keeps CRLF line endings; external editor |
+| Disk menu | Synchronise directories, format / copy / label a disk, Commander Link, disk cleanup |
 | Command line | Runs in your shell, history, insert file name, Ctrl+O user screen |
-| Tools | Find file by mask and content, directory tree, user menu (F2), extension file, saved setup |
+| Tools | Find file by mask and content, directory tree, system information, terminal, user menu (F2), auto menus, extension file |
+| Setup | Confirmations, key bar, mini status, clock, path prompt, four colour schemes, saved setup |
 | Mouse | Click, double click, right click to mark, wheel, menu bar, key bar |
+
+### Archives
+
+| Format | Open and extract | Create | Delete, add, edit inside |
+|---|---|---|---|
+| ZIP, JAR | yes, including passwords | yes | yes |
+| TAR, TAR.GZ, TAR.BZ2, TAR.XZ | yes | yes | yes |
+| 7z | yes, including passwords | yes | no |
+| GZ, BZ2, XZ (one file) | yes | yes | no |
+| RAR, LZH, CAB, ISO, CPIO | with `bsdtar` (part of Windows and macOS; `libarchive-tools` on Linux) | no | no |
+| ARJ | with `7z` installed | no | no |
+
+### Commander Link
+
+The original joined two PCs with a serial or parallel cable. Rusty Commander does it over SSH: install `rcmd` on
+both machines, choose **F9 → Disk → Commander Link** and enter `user@host`. The other machine's files appear in
+a panel; copy, move, view, edit, delete, search and synchronise work across the link, and commands typed there run
+on that machine (a POSIX shell is assumed). SSH provides the authentication and encryption, and nothing listens on
+the network. Set `RCMD_SSH` to use another SSH program, or `RCMD_REMOTE` if the far command is not `rcmd --serve`.
 
 ### Keys
 
@@ -61,11 +86,17 @@ On macOS, set the terminal to send Option as Meta for the Alt shortcuts.
 
 ### Differences from Norton Commander
 
-Not included: Commander Link and other machine-to-machine transfer, the DOS disk utilities, viewers for
-database, spreadsheet and picture formats, printing, archive formats other than ZIP, changing files inside an
-archive, and colour configuration. ZIP extraction does not restore Unix permissions or timestamps, and ZIP
-passwords are not supported. Copying keeps permissions and modification time, but not owner or extended
-attributes.
+Where the original relied on DOS or on hardware of its time, this does the nearest modern thing or nothing:
+
+- **Format, copy and label disk** use your system's tools. The command is put on the command line for you to check
+  and run; the program never runs it by itself.
+- **Terminal** puts `screen` (or `plink` on Windows) on the command line; there is no built-in modem terminal.
+- **MCI Mail** is not included: the service no longer exists.
+- **43/50-line EGA/VGA modes** are your terminal's window size.
+- **Viewers** cover current formats and dBase and PCX, not Lotus 1-2-3, Paradox or old word processor files.
+- **Colours** are chosen from four schemes, not edited element by element.
+- **Archives:** ARC, PAK and ZOO are not supported, and files are copied into and out of archives, not moved.
+- Copying keeps permissions and modification time, but not owner or extended attributes.
 
 ## Configuration
 
@@ -107,7 +138,7 @@ graph TD
 |---|---|---|
 | `domain` | The commander's model and rules | none |
 | `application` | Copy, move, delete, find, split, merge, written against the `FileSystem`, `Archiver` and `Observer` traits | through traits |
-| `infrastructure` | Those traits on the real OS | yes |
+| `infrastructure` | Those traits on the real OS: files, archives, file decoders, the SSH link, printing | yes |
 | `tui` | Terminal UI and composition root | terminal |
 
 ## Safety
@@ -115,6 +146,7 @@ graph TD
 - Copying a file onto itself, or a directory into itself, is refused.
 - A move deletes a source only after it was copied; skipped files stay where they were.
 - Delete removes symlinks and never follows them.
+- Archive entries cannot write outside the destination, and names received over the link are checked.
 - Copies and editor saves are written to a temporary file first, then renamed into place.
 
 ## Development

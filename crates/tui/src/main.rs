@@ -3,6 +3,7 @@
 mod actions;
 mod app;
 mod command;
+mod theme;
 mod ui;
 mod views;
 
@@ -22,7 +23,7 @@ use ratatui::crossterm::terminal::{
 };
 use ratatui::DefaultTerminal;
 use rc_application::{Observer, Overwrite};
-use rc_infrastructure::{config_dir, run_shell, LocalFs, Settings, ZipArchiver};
+use rc_infrastructure::{config_dir, run_shell, serve, Archives, RoutedFs, Settings, Viewers};
 
 use app::{App, Host};
 
@@ -70,6 +71,31 @@ impl TerminalHost<'_> {
 }
 
 impl Observer for TerminalHost<'_> {
+    fn password(&mut self, archive: &Path) -> Option<String> {
+        let mut typed = String::new();
+        loop {
+            let lines = [
+                format!("Password for {}", archive.display()),
+                "*".repeat(typed.chars().count()),
+                "Enter = OK   Esc = cancel".into(),
+            ];
+            self.popup(&lines, false);
+            match event::read() {
+                Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => match k.code {
+                    KeyCode::Enter => return Some(typed),
+                    KeyCode::Esc => return None,
+                    KeyCode::Backspace => {
+                        typed.pop();
+                    }
+                    KeyCode::Char(c) => typed.push(c),
+                    _ => {}
+                },
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
     fn progress(&mut self, path: &Path, done: u64, total: u64) -> bool {
         while event::poll(Duration::ZERO).unwrap_or(false) {
             if matches!(event::read(), Ok(Event::Key(k)) if k.code == KeyCode::Esc) {
@@ -111,6 +137,13 @@ impl Observer for TerminalHost<'_> {
 }
 
 impl Host for TerminalHost<'_> {
+    fn suspend(&mut self, work: &mut dyn FnMut()) {
+        let _ = leave();
+        work();
+        let _ = enter();
+        let _ = self.terminal.clear();
+    }
+
     fn begin(&mut self, title: &str) {
         self.title = title.to_string();
         self.last_draw = None;
@@ -169,7 +202,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 const USAGE: &str = "Usage: rcmd [LEFT_DIR [RIGHT_DIR]]
 A two-panel file manager in the spirit of Norton Commander. Press F1 inside for keys.
   -h, --help       show this help
-  -V, --version    show the version";
+  -V, --version    show the version
+      --serve      answer a Commander Link on stdin/stdout (used over ssh)";
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args_os()
@@ -185,8 +219,12 @@ fn main() -> io::Result<()> {
             println!("rcmd {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Some("--serve") => return serve(io::stdin().lock(), io::stdout().lock()),
         _ => {}
     }
+    // Ctrl+C belongs to the commands run from the command line, not to the commander.
+    // (Children get the default action back; in raw mode Ctrl+C is an ordinary key.)
+    ctrlc::set_handler(|| {}).map_err(io::Error::other)?;
     let config = config_dir();
     let cwd = std::env::current_dir()?;
     let resolve = |a: &String| -> io::Result<PathBuf> {
@@ -203,7 +241,15 @@ fn main() -> io::Result<()> {
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
     let right = args.get(1).map(resolve).transpose()?.or(saved).unwrap_or(cwd);
-    let mut app = App::new(Box::new(LocalFs), Box::new(ZipArchiver), config, [left, right]);
+    let files = RoutedFs::default();
+    let mut app = App::new(
+        Box::new(files.clone()),
+        Box::new(Archives),
+        Box::new(files),
+        Box::new(Viewers),
+        config,
+        [left, right],
+    );
 
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

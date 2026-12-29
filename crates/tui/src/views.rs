@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use rc_application::{subdirectories, FileSystem};
-use rc_domain::TextBuffer;
+use rc_domain::{table_lines, ArchiveLocation, Preview, TextBuffer};
+use rc_infrastructure::TempDir;
 
 /// Makes file bytes safe to draw: tabs expanded, control characters dotted.
 pub fn printable(line: &str) -> String {
@@ -28,8 +29,12 @@ pub struct Viewer {
     pub top: usize,
     pub left: usize,
     pub needle: String,
+    /// A decoded database, spreadsheet, document or picture.
+    pub preview: Option<Preview>,
+    /// F8: show the preview rather than the raw bytes.
+    pub formatted: bool,
     rows: Vec<String>,
-    laid_out: Option<(usize, bool, bool)>,
+    laid_out: Option<(usize, bool, bool, bool)>,
 }
 
 impl Viewer {
@@ -44,24 +49,48 @@ impl Viewer {
             top: 0,
             left: 0,
             needle: String::new(),
+            preview: None,
+            formatted: false,
             rows: Vec::new(),
             laid_out: None,
         }
     }
 
+    pub fn set_preview(&mut self, preview: Preview) {
+        self.preview = Some(preview);
+        self.formatted = true;
+        self.hex = false;
+        self.laid_out = None;
+    }
+
+    pub fn picture(&self) -> Option<(u32, u32, &[[u8; 3]])> {
+        match &self.preview {
+            Some(Preview::Image { width, height, pixels }) if self.formatted => Some((*width, *height, pixels)),
+            _ => None,
+        }
+    }
+
     /// Display rows for a screen of `width` columns, rebuilt only when the mode changes.
     pub fn rows(&mut self, width: usize) -> &[String] {
-        let key = (width.max(1), self.wrap, self.hex);
+        let key = (width.max(1), self.wrap, self.hex, self.formatted);
         if self.laid_out != Some(key) {
             self.laid_out = Some(key);
-            self.rows = if self.hex {
+            let preview = self.preview.as_ref().filter(|_| self.formatted);
+            self.rows = if let Some(Preview::Table(rows)) = preview {
+                table_lines(rows)
+            } else if let Some(Preview::Image { .. }) = preview {
+                Vec::new()
+            } else if self.hex && preview.is_none() {
                 self.data
                     .chunks(16)
                     .enumerate()
                     .map(|(i, c)| hex_row(i * 16, c))
                     .collect()
             } else {
-                let text = String::from_utf8_lossy(&self.data);
+                let text = match preview {
+                    Some(Preview::Text(t)) => t.as_str().into(),
+                    _ => String::from_utf8_lossy(&self.data),
+                };
                 let lines = text.split('\n').map(printable);
                 if self.wrap {
                     lines.flat_map(|l| wrap(&l, key.0)).collect()
@@ -124,6 +153,8 @@ pub struct Editor {
     pub top: usize,
     pub left: usize,
     pub needle: String,
+    /// Set when the file came out of an archive: saving puts it back.
+    pub back: Option<(ArchiveLocation, TempDir)>,
     /// Text rows visible at the last render, for PgUp/PgDn.
     pub height: usize,
 }

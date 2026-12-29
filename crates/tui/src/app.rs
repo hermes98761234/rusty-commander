@@ -6,13 +6,14 @@ use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use rc_application::{archive_children, Archiver, FileSystem, Observer};
+use rc_application::{archive_children, Archiver, FileSystem, Link, Observer, Previewer};
 use rc_domain::{
     association_for, expand_placeholders, ArchiveLocation, CommandLine, Entry, MenuItem, Panel, SortMode, ViewMode,
 };
 use rc_infrastructure::{quote, Settings};
 
 use crate::command::{menu, Command, LEFT, MENU_TITLES, RIGHT};
+use crate::theme::Theme;
 use crate::views::{Editor, Tree, Viewer};
 
 /// What the application needs from the terminal it runs in.
@@ -23,6 +24,8 @@ pub trait Host: Observer {
     fn run_command(&mut self, cmd: &str, cwd: &Path) -> io::Result<()>;
     /// Ctrl+O: reveals the output behind the panels until a key is pressed.
     fn user_screen(&mut self);
+    /// Leaves the panels while `work` runs, so that it can ask for a password.
+    fn suspend(&mut self, work: &mut dyn FnMut());
 }
 
 pub enum Screen {
@@ -34,8 +37,14 @@ pub enum Screen {
 /// What an input or confirmation dialog leads to.
 #[derive(Clone)]
 pub enum Action {
-    Transfer { sources: Vec<PathBuf>, move_files: bool },
-    Unpack { from: ArchiveLocation, names: Vec<String> },
+    Transfer {
+        sources: Vec<PathBuf>,
+        move_files: bool,
+    },
+    Unpack {
+        from: ArchiveLocation,
+        names: Vec<String>,
+    },
     Delete(Vec<PathBuf>),
     MkDir,
     NewFile,
@@ -53,6 +62,21 @@ pub enum Action {
     EditorSave,
     EditorDiscard,
     Run(Vec<String>),
+    ArchiveAdd {
+        base: PathBuf,
+        names: Vec<String>,
+        to: ArchiveLocation,
+    },
+    ArchiveDelete {
+        from: ArchiveLocation,
+        paths: Vec<String>,
+    },
+    Sync(Vec<(PathBuf, PathBuf)>),
+    LinkConnect,
+    LinkDisconnect,
+    Print(Vec<u8>),
+    ViewerProgram,
+    EditorProgram,
 }
 
 #[derive(Clone)]
@@ -61,6 +85,7 @@ pub enum Pick {
     History,
     Found(Vec<PathBuf>),
     UserMenu(Vec<MenuItem>, Option<PathBuf>),
+    Colour,
 }
 
 pub enum Dialog {
@@ -104,11 +129,24 @@ pub struct Options {
     pub confirm_delete: bool,
     pub confirm_overwrite: bool,
     pub confirm_exit: bool,
+    pub auto_menus: bool,
+    pub path_prompt: bool,
+    pub half_height: bool,
 }
 
 pub struct App {
     pub fs: Box<dyn FileSystem>,
     pub archiver: Box<dyn Archiver>,
+    pub link: Box<dyn Link>,
+    pub viewers: Box<dyn Previewer>,
+    pub theme: Theme,
+    /// External viewer and editor commands; empty picks the system's.
+    pub viewer_program: String,
+    pub editor_program: String,
+    /// (free, total) per panel, refreshed with the listing rather than on every frame.
+    pub space: [Option<(u64, u64)>; 2],
+    /// What the quick view or info panel on each side is showing.
+    pub quick: [Option<(PathBuf, Viewer)>; 2],
     pub config: PathBuf,
     pub panels: [Panel; 2],
     pub trees: [Option<Tree>; 2],
@@ -130,7 +168,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(fs: Box<dyn FileSystem>, archiver: Box<dyn Archiver>, config: PathBuf, paths: [PathBuf; 2]) -> App {
+    pub fn new(
+        fs: Box<dyn FileSystem>,
+        archiver: Box<dyn Archiver>,
+        link: Box<dyn Link>,
+        viewers: Box<dyn Previewer>,
+        config: PathBuf,
+        paths: [PathBuf; 2],
+    ) -> App {
         let settings = Settings::load(&config);
         let mut panels = paths.map(Panel::new);
         for (i, p) in panels.iter_mut().enumerate() {
@@ -146,6 +191,16 @@ impl App {
         let mut app = App {
             fs,
             archiver,
+            link,
+            viewers,
+            theme: Theme::ALL
+                .into_iter()
+                .find(|t| Some(t.label()) == settings.get("colours"))
+                .unwrap_or_default(),
+            viewer_program: settings.get("viewer").unwrap_or_default().to_string(),
+            editor_program: settings.get("editor").unwrap_or_default().to_string(),
+            space: [None, None],
+            quick: [None, None],
             config,
             panels,
             trees: [None, None],
@@ -162,6 +217,9 @@ impl App {
                 confirm_delete: settings.flag("confirm_delete", true),
                 confirm_overwrite: settings.flag("confirm_overwrite", true),
                 confirm_exit: settings.flag("confirm_exit", true),
+                auto_menus: settings.flag("auto_menus", false),
+                path_prompt: settings.flag("path_prompt", true),
+                half_height: settings.flag("half_height", false),
             },
             quit: false,
             areas: [Rect::default(); 2],
@@ -175,6 +233,9 @@ impl App {
             if app.panels[i].view == ViewMode::Tree {
                 app.trees[i] = Some(Tree::new(app.fs.as_ref(), &app.panels[i].path));
             }
+        }
+        if app.options.auto_menus {
+            app.user_menu();
         }
         app
     }
@@ -255,6 +316,8 @@ impl App {
     pub fn reload_panel(&mut self, i: usize) {
         let entries = self.listing(i);
         self.panels[i].set_entries(entries);
+        self.space[i] = self.fs.space(&self.panels[i].path);
+        self.quick = [None, None];
     }
 
     pub fn reload(&mut self) {
@@ -341,8 +404,12 @@ impl App {
         if let Some(cmd) = association_for(&associations, &e.name) {
             let cmd = expand_placeholders(&cmd, &e.name, &dir.to_string_lossy(), quote);
             self.run_command(&cmd, host);
-        } else if e.extension().eq_ignore_ascii_case("zip") {
-            self.open_archive(path, String::new(), None);
+        } else if self.archiver.handles(&e.name) {
+            if self.remote_dir(&dir).is_some() {
+                self.error("Copy the archive to this machine before opening it.");
+            } else {
+                self.open_archive(path, String::new(), None);
+            }
         } else if e.executable {
             let cmd = if cfg!(windows) {
                 quote(&e.name)
@@ -372,6 +439,10 @@ impl App {
             let target = match arg {
                 "" | "~" => home,
                 ".." => return self.go_up(),
+                // An absolute path typed on a linked panel stays on that machine.
+                a if a.starts_with('/') && self.remote_dir(&dir).is_some() => {
+                    self.link.root().join(a.trim_start_matches('/'))
+                }
                 a => match a.strip_prefix("~/") {
                     Some(rest) => home.join(rest),
                     None => dir.join(a),
@@ -381,10 +452,33 @@ impl App {
             let target = normalize(&target);
             return self.chdir(self.active, target, None);
         }
-        if let Err(e) = host.run_command(cmd, &dir) {
+        let (line, cwd) = match (self.remote_dir(&dir), self.link.host()) {
+            // ponytail: assumes a POSIX shell on the other side.
+            (Some(there), Some(name)) => {
+                let script = format!("cd '{}' && {cmd}", there.replace('\'', r"'\''"));
+                let ssh = std::env::var("RCMD_SSH").unwrap_or_else(|_| "ssh".into());
+                (format!("{} -t -- {name} {}", quote(&ssh), quote(&script)), dirs_home())
+            }
+            _ => (cmd.to_string(), dir),
+        };
+        if let Err(e) = host.run_command(&line, &cwd) {
             self.error(e);
         }
         self.reload();
+    }
+
+    /// A directory as the user knows it: `host:/path` across the link.
+    pub fn shown_path(&self, dir: &Path) -> String {
+        match (self.remote_dir(dir), self.link.host()) {
+            (Some(there), Some(host)) => format!("{host}:{there}"),
+            _ => dir.display().to_string(),
+        }
+    }
+
+    /// The directory on the linked machine that `dir` stands for.
+    pub fn remote_dir(&self, dir: &Path) -> Option<String> {
+        let rest = dir.strip_prefix(self.link.root()).ok()?;
+        Some(format!("/{}", rest.to_string_lossy().replace('\\', "/")))
     }
 
     // ---- input ---------------------------------------------------------------
@@ -462,6 +556,8 @@ impl App {
             let cmd = match (n, ctrl, alt, shift) {
                 (1, false, true, _) => C::Drive(LEFT),
                 (2, false, true, _) => C::Drive(RIGHT),
+                (3, false, true, _) => C::ExternalView,
+                (4, false, true, _) => C::ExternalEdit,
                 (5, false, true, _) => C::Pack,
                 (6, false, true, _) => C::Unpack,
                 (7, false, true, _) => C::Find,

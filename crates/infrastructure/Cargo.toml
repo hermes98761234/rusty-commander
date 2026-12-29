@@ -11,7 +11,17 @@ rc-application = { path = "../application" }
 dirs = "7.0.0"
 same-file = "1.0.6"
 fs4 = "1.1.1"
-zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.1", default-features = false, features = ["aes-crypto", "chrono", "deflate"] }
+tar = "0.4.47"
+flate2 = "1.2.0"
+sevenz-rust2 = "0.30.0"
+lzma-rust2 = { version = "0.27.0", features = ["xz"] }
+bzip2 = "0.6.1"
+calamine = "0.41.0"
+chrono = "0.4.46"
+pcx = "0.2.5"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 
 [dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 tempfile = "3.27.0"

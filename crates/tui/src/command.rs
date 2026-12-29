@@ -50,9 +50,26 @@ pub enum Command {
     ToggleConfirmOverwrite,
     ToggleConfirmExit,
     SaveSetup,
+    Sync,
+    FormatDisk,
+    CopyDisk,
+    LabelDisk,
+    Link,
+    Cleanup,
+    SystemInfo,
+    Terminal,
+    Print,
+    ExternalView,
+    ExternalEdit,
+    Colours,
+    ToggleAutoMenus,
+    TogglePathPrompt,
+    ToggleHalfHeight,
+    SetViewerProgram,
+    SetEditorProgram,
 }
 
-pub const MENU_TITLES: [&str; 5] = ["Left", "Files", "Commands", "Options", "Right"];
+pub const MENU_TITLES: [&str; 6] = ["Left", "Files", "Disk", "Commands", "Options", "Right"];
 
 /// `None` is a separator line.
 pub type MenuEntry = Option<(&'static str, &'static str, Command)>;
@@ -90,6 +107,9 @@ pub fn menu(index: usize) -> Vec<MenuEntry> {
             Some(("User menu", "F2", UserMenu)),
             Some(("View", "F3", View)),
             Some(("Edit", "F4", Edit)),
+            Some(("External view", "Alt+F3", ExternalView)),
+            Some(("External edit", "Alt+F4", ExternalEdit)),
+            Some(("Print", "", Print)),
             Some(("New file...", "Shift+F4", NewFile)),
             Some(("Copy", "F5", Copy)),
             Some(("Rename or move", "F6", Move)),
@@ -101,14 +121,22 @@ pub fn menu(index: usize) -> Vec<MenuEntry> {
             Some(("Unselect group", "Gray -", UnselectGroup)),
             Some(("Invert selection", "Gray *", Invert)),
             None,
-            Some(("Pack to ZIP", "Alt+F5", Pack)),
-            Some(("Unpack ZIP", "Alt+F6", Unpack)),
+            Some(("Pack files", "Alt+F5", Pack)),
+            Some(("Unpack archive", "Alt+F6", Unpack)),
             Some(("Split file...", "", Split)),
             Some(("Merge files", "", Merge)),
             None,
             Some(("Quit", "F10", Quit)),
         ],
         2 => vec![
+            Some(("Synchronise directories", "", Sync)),
+            Some(("Format diskette...", "", FormatDisk)),
+            Some(("Copy diskette...", "", CopyDisk)),
+            Some(("Label disk...", "", LabelDisk)),
+            Some(("Commander Link...", "", Link)),
+            Some(("Disk cleanup", "", Cleanup)),
+        ],
+        3 => vec![
             Some(("Directory tree", "Alt+F10", Tree)),
             Some(("Find file", "Alt+F7", Find)),
             Some(("History", "Alt+F8", History)),
@@ -121,8 +149,11 @@ pub fn menu(index: usize) -> Vec<MenuEntry> {
             None,
             Some(("Edit user menu", "", EditMenu)),
             Some(("Edit extension file", "", EditExtensions)),
+            None,
+            Some(("System information", "", SystemInfo)),
+            Some(("Terminal...", "", Terminal)),
         ],
-        3 => vec![
+        4 => vec![
             Some(("Confirm delete", "", ToggleConfirmDelete)),
             Some(("Confirm overwrite", "", ToggleConfirmOverwrite)),
             Some(("Confirm exit", "", ToggleConfirmExit)),
@@ -131,6 +162,13 @@ pub fn menu(index: usize) -> Vec<MenuEntry> {
             Some(("Key bar", "Ctrl+B", ToggleKeyBar)),
             Some(("Mini status", "", ToggleMiniStatus)),
             Some(("Clock", "", ToggleClock)),
+            Some(("Path prompt", "", TogglePathPrompt)),
+            Some(("Half-height panels", "", ToggleHalfHeight)),
+            Some(("Auto menus", "", ToggleAutoMenus)),
+            None,
+            Some(("Colours...", "", Colours)),
+            Some(("External viewer...", "", SetViewerProgram)),
+            Some(("External editor...", "", SetEditorProgram)),
             None,
             Some(("Save setup", "Shift+F9", SaveSetup)),
         ],
@@ -147,7 +185,8 @@ Tab            switch panel          Enter        open dir / archive / file
 Ins, Ctrl+T    select file           + - *        select, unselect, invert
 Alt+letters    quick search          Ctrl+PgUp    parent directory
 Ctrl+\\         root directory        Shift+F4     new file
-Alt+F1/F2      drive left/right      Alt+F5/F6    pack / unpack ZIP
+Alt+F1/F2      drive left/right      Alt+F5/F6    pack / unpack
+Alt+F3/F4      external view/edit    F9 Disk      sync, link, disks
 Alt+F7         find file             Alt+F8       command history
 Alt+F10        directory tree        Ctrl+A       file attributes
 Ctrl+F1/F2     panel on/off          Ctrl+F3..F7  sort mode
@@ -160,7 +199,7 @@ Ctrl+J         file name to command line          Ctrl+E/X  history
 
 Mouse: click selects, double click opens, right click marks.
 
-Viewer:  F2 wrap  F4 hex  F7 search  Shift+F7 next  Esc close
+Viewer:  F2 wrap  F4 hex  F7 search  F8 raw/formatted  F9 print  Esc close
 Editor:  F2 save  F3 mark block  F5 copy  F6 move  F8 delete block
          F4 replace  F7 search  Shift+F7 next  Ctrl+Y del line
          Ctrl+Z undo  Ins overwrite  Esc close";
